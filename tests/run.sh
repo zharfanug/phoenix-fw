@@ -8,6 +8,7 @@ exec docker run --rm --cap-add NET_ADMIN --cap-add SYS_ADMIN \
   --sysctl net.ipv4.ip_forward=1 \
   -v "$PWD:/src:ro" -w /src -e CARGO_TARGET_DIR=/cache/target -v phoenix-fw-cache:/cache \
   -v phoenix-fw-cargo:/usr/local/cargo/registry phoenix-fw-test sh -ec '
+    mkdir -p /run/phoenix-unbound
     cargo fmt --check
     cargo clippy -q --locked --all-targets -- -D warnings
     cargo test -q --locked -- --include-ignored'

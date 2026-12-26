@@ -1,0 +1,546 @@
+//! The management API. The web interface uses nothing else.
+
+use crate::{
+    access::{self, Rights},
+    accounts::{self, Account, Accounts},
+    diff::diff,
+    model::Config,
+    store::{self, Apply, Store, now},
+    system,
+};
+use axum::{
+    Json, Router,
+    extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, Path, State, rejection::JsonRejection},
+    http::{HeaderMap, HeaderValue, StatusCode, header, request::Parts},
+    response::{IntoResponse, Response},
+    routing::{delete, get, post},
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    net::SocketAddr,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    time::Duration,
+};
+
+const COOKIE: &str = "phoenix_session";
+
+pub struct App<A> {
+    pub store: Mutex<Store<A>>,
+    pub accounts: Mutex<Accounts>,
+}
+
+/// A panic in one request must not lock everyone out. Both stores keep their
+/// truth on disk, so carrying on is safe.
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+pub struct ApiError(StatusCode, Value);
+
+impl ApiError {
+    fn new(code: StatusCode, text: impl ToString) -> Self {
+        ApiError(code, json!({"error": text.to_string()}))
+    }
+    fn forbidden(text: &str) -> Self {
+        Self::new(StatusCode::FORBIDDEN, text)
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (self.0, Json(self.1)).into_response()
+    }
+}
+
+impl From<store::Error> for ApiError {
+    fn from(e: store::Error) -> Self {
+        let code = match &e {
+            store::Error::Invalid(p) => {
+                return ApiError(StatusCode::UNPROCESSABLE_ENTITY, json!({"error": "the configuration has problems", "details": p}));
+            }
+            store::Error::Conflict(_) => StatusCode::CONFLICT,
+            store::Error::NoSuchVersion(_) => StatusCode::NOT_FOUND,
+            store::Error::Io(_) | store::Error::Apply(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        };
+        Self::new(code, e)
+    }
+}
+
+impl From<accounts::Error> for ApiError {
+    fn from(e: accounts::Error) -> Self {
+        let code = match e {
+            accounts::Error::Refused(_) => StatusCode::BAD_REQUEST,
+            accounts::Error::WrongLogin => StatusCode::UNAUTHORIZED,
+            accounts::Error::Locked => StatusCode::TOO_MANY_REQUESTS,
+            accounts::Error::Database(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        };
+        Self::new(code, e)
+    }
+}
+
+impl From<JsonRejection> for ApiError {
+    fn from(e: JsonRejection) -> Self {
+        Self::new(e.status(), e.body_text())
+    }
+}
+
+impl From<serde_json::Error> for ApiError {
+    fn from(e: serde_json::Error) -> Self {
+        Self::new(StatusCode::INTERNAL_SERVER_ERROR, e)
+    }
+}
+
+type Reply = Result<Response, ApiError>;
+type Body<T> = Result<Json<T>, JsonRejection>;
+
+fn ok(v: impl serde::Serialize) -> Reply {
+    Ok(Json(v).into_response())
+}
+
+/// A logged-in administrator. A handler that takes one cannot be reached
+/// without a session.
+pub struct Admin {
+    account: Account,
+    rights: Rights,
+    source: String,
+    token: String,
+}
+
+fn token(h: &HeaderMap) -> Option<&str> {
+    let cookies = h.get(header::COOKIE)?.to_str().ok()?;
+    cookies.split("; ").find_map(|c| c.strip_prefix(COOKIE)?.strip_prefix('='))
+}
+
+impl<A: Apply + Send + 'static> FromRequestParts<Arc<App<A>>> for Admin {
+    type Rejection = ApiError;
+    async fn from_request_parts(p: &mut Parts, app: &Arc<App<A>>) -> Result<Self, ApiError> {
+        let denied = || ApiError::new(StatusCode::UNAUTHORIZED, "not logged in");
+        let token = token(&p.headers).ok_or_else(denied)?.to_string();
+        let source = p.extensions.get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip().to_string()).unwrap_or_default();
+        blocking(app, move |app| {
+            let account = lock(&app.accounts).session(&token, now())?.ok_or_else(denied)?;
+            let rights = access::rights(&account.role, &lock(&app.store).running()?);
+            Ok(Admin { account, rights, source, token })
+        })
+        .await
+    }
+}
+
+impl Admin {
+    fn superuser(&self) -> Result<(), ApiError> {
+        if self.rights.superuser { Ok(()) } else { Err(ApiError::forbidden("only a superuser may do this")) }
+    }
+
+    /// Refuses when `a` and `b` differ in an area this role may not edit.
+    fn may_change(&self, a: &Config, b: &Config) -> Result<(), ApiError> {
+        let not_allowed: Vec<_> = access::changed(a, b).difference(&self.rights.edit).map(|x| format!("{x:?}").to_lowercase()).collect();
+        if not_allowed.is_empty() {
+            Ok(())
+        } else {
+            Err(ApiError::forbidden(&format!("your role may not change: {}", not_allowed.join(", "))))
+        }
+    }
+
+    fn may_edit_something(&self) -> Result<(), ApiError> {
+        if self.rights.edit.is_empty() { Err(ApiError::forbidden("your role can only read")) } else { Ok(()) }
+    }
+
+    fn audit<A>(&self, app: &App<A>, action: &str, detail: &str) -> Result<(), ApiError> {
+        Ok(lock(&app.accounts).audit(&self.account.name, &self.source, action, detail)?)
+    }
+}
+
+/// Runs work that waits for disks or programs outside the async threads.
+async fn blocking<A, T, F>(app: &Arc<App<A>>, f: F) -> Result<T, ApiError>
+where
+    A: Send + 'static,
+    T: Send + 'static,
+    F: FnOnce(&App<A>) -> Result<T, ApiError> + Send + 'static,
+{
+    let app = app.clone();
+    match tokio::task::spawn_blocking(move || f(&app)).await {
+        Ok(r) => r,
+        Err(e) => Err(ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e)),
+    }
+}
+
+type Ctx<A> = State<Arc<App<A>>>;
+
+pub fn router<A: Apply + Send + 'static>(app: Arc<App<A>>) -> Router {
+    let api = Router::new()
+        .route("/login", post(login::<A>))
+        .route("/logout", post(logout::<A>))
+        .route("/me", get(me))
+        .route("/status", get(status::<A>))
+        .route("/interfaces", get(interfaces::<A>))
+        .route("/candidate", get(candidate::<A>).put(edit::<A>).delete(discard::<A>))
+        .route("/candidate/diff", get(candidate_diff::<A>))
+        .route("/candidate/problems", get(problems::<A>))
+        .route("/commit", post(commit::<A>))
+        .route("/commit/confirm", post(confirm::<A>))
+        .route("/versions", get(versions::<A>))
+        .route("/versions/{n}", get(version::<A>))
+        .route("/versions/{n}/load", post(load::<A>))
+        .route("/admins", get(admins::<A>))
+        .route("/admins/{name}", delete(delete_admin::<A>).put(set_admin::<A>))
+        .route("/audit", get(audit_log::<A>))
+        .fallback(|| async { ApiError::new(StatusCode::NOT_FOUND, "no such API call") })
+        .layer(DefaultBodyLimit::max(16 << 20))
+        .layer(axum::middleware::map_response(|mut r: Response| async {
+            r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            r
+        }))
+        .with_state(app);
+    Router::new().nest("/api/v1", api)
+}
+
+#[derive(Deserialize)]
+struct Login {
+    user: String,
+    password: String,
+}
+
+// JSON bodies need the JSON content type, which other sites cannot send here.
+async fn login<A: Send + 'static>(State(app): Ctx<A>, ConnectInfo(from): ConnectInfo<SocketAddr>, body: Body<Login>) -> Reply {
+    let Json(l) = body?;
+    blocking(&app, move |app| {
+        let mut a = lock(&app.accounts);
+        let source = from.ip().to_string();
+        let name: String = l.user.chars().take(64).collect();
+        match a.login(&l.user, &l.password, &source, now()) {
+            Ok(token) => {
+                a.audit(&name, &source, "login", "")?;
+                Ok(([(header::SET_COOKIE, format!("{COOKIE}={token}; Path=/; HttpOnly; Secure; SameSite=Strict"))], Json(json!({})))
+                    .into_response())
+            }
+            Err(e) => {
+                a.audit(&name, &source, "login failed", "")?;
+                Err(e.into())
+            }
+        }
+    })
+    .await
+}
+
+async fn logout<A: Apply + Send + 'static>(State(app): Ctx<A>, admin: Admin) -> Reply {
+    blocking(&app, move |app| {
+        admin.audit(app, "logout", "")?;
+        lock(&app.accounts).logout(&admin.token);
+        Ok(([(header::SET_COOKIE, format!("{COOKIE}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Strict"))], Json(json!({})))
+            .into_response())
+    })
+    .await
+}
+
+async fn me(admin: Admin) -> Reply {
+    ok(json!({"name": admin.account.name, "role": admin.account.role, "rights": admin.rights}))
+}
+
+async fn status<A: Apply + Send + 'static>(State(app): Ctx<A>, _: Admin) -> Reply {
+    blocking(&app, |app| {
+        let s = lock(&app.store).state();
+        ok(json!({"running": s.running, "undo_at": s.pending.map(|p| p.until), "now": now()}))
+    })
+    .await
+}
+
+async fn interfaces<A: Apply + Send + 'static>(State(app): Ctx<A>, _: Admin) -> Reply {
+    blocking(&app, |_| ok(system::adapters().map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?)).await
+}
+
+fn etag(c: &Config) -> Result<String, ApiError> {
+    let hash = Sha256::digest(serde_json::to_vec(c)?);
+    Ok(format!("\"{}\"", hash[..16].iter().map(|b| format!("{b:02x}")).collect::<String>()))
+}
+
+async fn candidate<A: Apply + Send + 'static>(State(app): Ctx<A>, _: Admin) -> Reply {
+    blocking(&app, |app| {
+        let c = lock(&app.store).candidate()?;
+        Ok(([(header::ETAG, etag(&c)?)], Json(c)).into_response())
+    })
+    .await
+}
+
+/// Needs `If-Match`, so two administrators cannot overwrite each other.
+async fn edit<A: Apply + Send + 'static>(State(app): Ctx<A>, admin: Admin, headers: HeaderMap, body: Body<Config>) -> Reply {
+    admin.may_edit_something()?;
+    let Json(next) = body?;
+    blocking(&app, move |app| {
+        let mut store = lock(&app.store);
+        let current = store.candidate()?;
+        if headers.get(header::IF_MATCH).and_then(|v| v.to_str().ok()) != Some(&etag(&current)?) {
+            return Err(ApiError::new(StatusCode::PRECONDITION_FAILED, "someone else changed the candidate, load it again"));
+        }
+        admin.may_change(&current, &next)?;
+        admin.audit(app, "edit candidate", "")?;
+        store.set_candidate(&next)?;
+        Ok(([(header::ETAG, etag(&next)?)], Json(json!({}))).into_response())
+    })
+    .await
+}
+
+async fn discard<A: Apply + Send + 'static>(State(app): Ctx<A>, admin: Admin) -> Reply {
+    blocking(&app, move |app| {
+        let mut store = lock(&app.store);
+        admin.may_edit_something()?;
+        admin.may_change(&store.candidate()?, &store.running()?)?;
+        admin.audit(app, "discard candidate", "")?;
+        ok(store.discard()?)
+    })
+    .await
+}
+
+async fn candidate_diff<A: Apply + Send + 'static>(State(app): Ctx<A>, _: Admin) -> Reply {
+    blocking(&app, |app| {
+        let store = lock(&app.store);
+        ok(diff(&store.running()?, &store.candidate()?)?)
+    })
+    .await
+}
+
+async fn problems<A: Apply + Send + 'static>(State(app): Ctx<A>, _: Admin) -> Reply {
+    blocking(&app, |app| ok(lock(&app.store).candidate()?.problems())).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Commit {
+    #[serde(default)]
+    comment: String,
+    /// Undo the commit after this time unless it is confirmed.
+    undo_after_seconds: Option<u64>,
+}
+
+async fn commit<A: Apply + Send + 'static>(State(app): Ctx<A>, admin: Admin, body: Body<Commit>) -> Reply {
+    let Json(c) = body?;
+    if c.undo_after_seconds.is_some_and(|s| !(10..=3600).contains(&s)) {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "undo_after_seconds must be 10 to 3600"));
+    }
+    blocking(&app, move |app| {
+        let mut store = lock(&app.store);
+        admin.may_edit_something()?;
+        admin.may_change(&store.running()?, &store.candidate()?)?;
+        admin.audit(app, "commit", &c.comment)?;
+        match store.commit(&admin.account.name, &c.comment, now(), c.undo_after_seconds.map(Duration::from_secs)) {
+            Ok(n) => ok(json!({"version": n})),
+            Err(e) => {
+                admin.audit(app, "commit failed", &e.to_string())?;
+                Err(e.into())
+            }
+        }
+    })
+    .await
+}
+
+async fn confirm<A: Apply + Send + 'static>(State(app): Ctx<A>, admin: Admin) -> Reply {
+    blocking(&app, move |app| {
+        admin.may_edit_something()?;
+        admin.audit(app, "confirm commit", "")?;
+        ok(lock(&app.store).confirm()?)
+    })
+    .await
+}
+
+async fn versions<A: Apply + Send + 'static>(State(app): Ctx<A>, _: Admin) -> Reply {
+    blocking(&app, |app| ok(lock(&app.store).history()?)).await
+}
+
+async fn version<A: Apply + Send + 'static>(State(app): Ctx<A>, _: Admin, Path(n): Path<u32>) -> Reply {
+    blocking(&app, move |app| ok(lock(&app.store).version(n)?)).await
+}
+
+async fn load<A: Apply + Send + 'static>(State(app): Ctx<A>, admin: Admin, Path(n): Path<u32>) -> Reply {
+    blocking(&app, move |app| {
+        let mut store = lock(&app.store);
+        admin.may_edit_something()?;
+        admin.may_change(&store.candidate()?, &store.version(n)?.config)?;
+        admin.audit(app, "load version", &n.to_string())?;
+        ok(store.load(n)?)
+    })
+    .await
+}
+
+async fn admins<A: Apply + Send + 'static>(State(app): Ctx<A>, admin: Admin) -> Reply {
+    admin.superuser()?;
+    blocking(&app, |app| ok(lock(&app.accounts).list()?)).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SetAdmin {
+    role: String,
+    password: Option<String>,
+}
+
+async fn set_admin<A: Apply + Send + 'static>(State(app): Ctx<A>, admin: Admin, Path(name): Path<String>, body: Body<SetAdmin>) -> Reply {
+    admin.superuser()?;
+    let Json(s) = body?;
+    blocking(&app, move |app| {
+        let running = lock(&app.store).running()?;
+        let known =
+            [access::SUPERUSER, access::READONLY].contains(&s.role.as_str()) || running.roles.iter().any(|r| r.id.to_string() == s.role);
+        if !known {
+            return Err(ApiError::new(StatusCode::BAD_REQUEST, "there is no such role in the running configuration"));
+        }
+        admin.audit(app, "set administrator", &format!("{name} {}", s.role))?;
+        ok(lock(&app.accounts).set(&name, &s.role, s.password.as_deref())?)
+    })
+    .await
+}
+
+async fn delete_admin<A: Apply + Send + 'static>(State(app): Ctx<A>, admin: Admin, Path(name): Path<String>) -> Reply {
+    admin.superuser()?;
+    blocking(&app, move |app| {
+        admin.audit(app, "delete administrator", &name)?;
+        ok(lock(&app.accounts).delete(&name)?)
+    })
+    .await
+}
+
+async fn audit_log<A: Apply + Send + 'static>(State(app): Ctx<A>, admin: Admin) -> Reply {
+    admin.superuser()?;
+    blocking(&app, |app| ok(lock(&app.accounts).audit_log(500)?)).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{
+        body::{Body as HttpBody, to_bytes},
+        http::Request,
+    };
+    use tower::ServiceExt;
+
+    struct Fake;
+    impl Apply for Fake {
+        fn check(&mut self, _: &Config) -> Result<(), String> {
+            Ok(())
+        }
+        fn apply(&mut self, _: &Config) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    const PW: &str = "correct horse battery";
+
+    struct Client {
+        app: Router,
+        cookie: String,
+    }
+
+    impl Client {
+        async fn call(&self, method: &str, path: &str, body: Value, tag: &str) -> (u16, Value, HeaderMap) {
+            let from: SocketAddr = "192.0.2.1:1000".parse().unwrap();
+            let r = Request::builder()
+                .method(method)
+                .uri(format!("/api/v1/{path}"))
+                .header("content-type", "application/json")
+                .header("cookie", &self.cookie)
+                .header("if-match", tag)
+                .extension(ConnectInfo(from))
+                .body(HttpBody::from(body.to_string()))
+                .unwrap();
+            let r = self.app.clone().oneshot(r).await.unwrap();
+            let (code, headers) = (r.status().as_u16(), r.headers().clone());
+            let b = to_bytes(r.into_body(), usize::MAX).await.unwrap();
+            (code, serde_json::from_slice(&b).unwrap_or(Value::Null), headers)
+        }
+
+        #[track_caller]
+        fn expect(&self, want: u16, method: &'static str, path: &str, body: Value) -> impl Future<Output = Value> {
+            let (at, path) = (std::panic::Location::caller(), path.to_string());
+            async move {
+                let (got, v, _) = self.call(method, &path, body, "").await;
+                assert_eq!(got, want, "{method} {path} at {at}: {v}");
+                v
+            }
+        }
+
+        async fn put(&self, want: u16, change: impl FnOnce(&mut Value)) {
+            let (_, mut c, h) = self.call("GET", "candidate", Value::Null, "").await;
+            change(&mut c);
+            let (got, v, _) = self.call("PUT", "candidate", c, h["etag"].to_str().unwrap()).await;
+            assert_eq!(got, want, "{v}");
+        }
+
+        async fn login(app: &Router, user: &str) -> Client {
+            let mut c = Client { app: app.clone(), cookie: String::new() };
+            let (code, _, h) = c.call("POST", "login", json!({"user": user, "password": PW}), "").await;
+            assert_eq!(code, 200);
+            let set = h["set-cookie"].to_str().unwrap();
+            assert!(set.contains("HttpOnly; Secure; SameSite=Strict"));
+            c.cookie = set.split(';').next().unwrap().into();
+            c
+        }
+    }
+
+    #[tokio::test]
+    async fn roles_and_commits() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), Fake, Config::empty("phoenix".parse().unwrap())).unwrap();
+        let mut a = Accounts::open(&dir.path().join("state.db")).unwrap();
+        a.set("root", "superuser", Some(PW)).unwrap();
+        a.set("view", "readonly", Some(PW)).unwrap();
+        let app = router(Arc::new(App { store: store.into(), accounts: a.into() }));
+
+        let nobody = Client { app: app.clone(), cookie: format!("{COOKIE}=guess") };
+        for p in ["me", "status", "candidate", "candidate/diff", "versions", "versions/1", "admins", "audit", "interfaces"] {
+            nobody.expect(401, "GET", p, Value::Null).await;
+        }
+        let root = Client::login(&app, "root").await;
+        let view = Client::login(&app, "view").await;
+
+        // Roles come from the committed configuration.
+        root.expect(400, "PUT", "admins/pol", json!({"role": "rules", "password": PW})).await;
+        root.put(200, |c| c["roles"] = json!([{"id": "rules", "name": "Rules", "edit": ["policy", "objects"]}])).await;
+        view.expect(403, "POST", "commit", json!({})).await;
+        assert_eq!(root.expect(200, "POST", "commit", json!({"comment": "roles"})).await["version"], 1);
+        root.expect(200, "PUT", "admins/pol", json!({"role": "rules", "password": PW})).await;
+        let pol = Client::login(&app, "pol").await;
+
+        // Each role can only touch its areas.
+        let address = json!([{"id": "a", "name": "A", "type": "network", "value": "10.0.0.1"}]);
+        view.put(403, |c| c["addresses"] = address.clone()).await;
+        pol.put(403, |c| c["hostname"] = json!("mine")).await;
+        pol.put(403, |c| c["roles"] = json!([])).await;
+        pol.put(200, |c| c["addresses"] = address.clone()).await;
+        pol.expect(403, "GET", "admins", Value::Null).await;
+        pol.expect(403, "PUT", "admins/pol", json!({"role": "superuser"})).await;
+        pol.expect(403, "GET", "audit", Value::Null).await;
+        assert_eq!(view.expect(200, "GET", "candidate/diff", Value::Null).await[0]["op"], "added");
+
+        // Someone else's edits in other areas cannot be slipped through.
+        root.put(200, |c| c["hostname"] = json!("fw1")).await;
+        pol.expect(403, "POST", "commit", json!({})).await;
+        pol.expect(403, "DELETE", "candidate", Value::Null).await;
+
+        // A stale or missing tag, broken values and broken references.
+        root.expect(412, "PUT", "candidate", json!({"hostname": "x"})).await;
+        root.expect(422, "PUT", "candidate", json!({"hostname": "a b"})).await;
+        root.put(200, |c| c["policy"] = json!([])).await;
+        root.put(200, |c| c["routes"] = json!([{"destination": "0.0.0.0/0", "gateway": "192.0.2.1"}])).await;
+        assert_eq!(root.expect(422, "POST", "commit", json!({})).await["details"].as_array().unwrap().len(), 1);
+        root.put(200, |c| c["routes"] = json!([])).await;
+
+        root.expect(400, "POST", "commit", json!({"undo_after_seconds": 1})).await;
+        root.expect(200, "POST", "commit", json!({"undo_after_seconds": 60})).await;
+        assert!(root.expect(200, "GET", "status", Value::Null).await["undo_at"].is_u64());
+        root.expect(409, "POST", "commit", json!({})).await;
+        root.expect(200, "POST", "commit/confirm", json!({})).await;
+        root.expect(409, "POST", "commit/confirm", json!({})).await;
+        assert_eq!(view.expect(200, "GET", "versions", Value::Null).await.as_array().unwrap().len(), 2);
+        pol.expect(403, "POST", "versions/1/load", json!({})).await;
+        root.expect(200, "POST", "versions/1/load", json!({})).await;
+        root.expect(404, "GET", "versions/9", Value::Null).await;
+
+        root.expect(400, "DELETE", "admins/root", Value::Null).await;
+        root.expect(200, "DELETE", "admins/view", Value::Null).await;
+        view.expect(401, "GET", "me", Value::Null).await;
+        pol.expect(200, "POST", "logout", json!({})).await;
+        pol.expect(401, "GET", "me", Value::Null).await;
+        let log = root.expect(200, "GET", "audit", Value::Null).await.to_string();
+        assert!(log.contains("commit failed") && !log.contains(PW));
+    }
+}

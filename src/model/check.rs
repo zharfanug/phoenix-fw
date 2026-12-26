@@ -1,4 +1,5 @@
 use super::*;
+use crate::access;
 use std::collections::{HashMap, HashSet};
 
 impl Config {
@@ -17,6 +18,10 @@ impl Config {
             self.services.iter().map(|s| (&s.id, &s.name)).chain(self.service_groups.iter().map(|g| (&g.id, &g.name))),
             &mut p,
         );
+        unique("role", self.roles.iter().map(|r| (&r.id, &r.name)), &mut p);
+        for r in self.roles.iter().filter(|r| [access::SUPERUSER, access::READONLY].contains(&r.id.to_string().as_str())) {
+            p.push(format!("role \"{}\": {} is built in", r.name, r.id));
+        }
         unique("rule", self.policy.iter().map(|r| (&r.id, &r.name)), &mut p);
         unique("NAT rule", self.nat.iter().map(|r| (&r.id, &r.name)), &mut p);
 

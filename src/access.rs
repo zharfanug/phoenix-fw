@@ -1,0 +1,77 @@
+//! Who may change what.
+//!
+//! Role definitions are part of the configuration. Which administrator has
+//! which role is in the accounts database.
+
+use crate::model::Config;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+
+/// A part of the configuration that a role may edit. Reading is always allowed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Area {
+    Policy,
+    Nat,
+    Objects,
+    Network,
+    /// Host name, time and the role definitions themselves.
+    Device,
+}
+
+/// What one administrator may do right now.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Rights {
+    /// Accounts, audit log, and every area.
+    pub superuser: bool,
+    pub edit: BTreeSet<Area>,
+}
+
+pub const SUPERUSER: &str = "superuser";
+pub const READONLY: &str = "readonly";
+
+/// Looks up a role in the running configuration. An unknown role can only read.
+pub fn rights(role: &str, c: &Config) -> Rights {
+    use Area::*;
+    if role == SUPERUSER {
+        return Rights { superuser: true, edit: [Policy, Nat, Objects, Network, Device].into() };
+    }
+    let edit = c.roles.iter().find(|r| r.id.to_string() == role).map(|r| r.edit.clone()).unwrap_or_default();
+    Rights { superuser: false, edit }
+}
+
+/// The areas in which two configurations differ.
+pub fn changed(a: &Config, b: &Config) -> BTreeSet<Area> {
+    // Listing every field makes the compiler ask for an area when one is added.
+    let Config {
+        hostname,
+        ntp,
+        roles,
+        zones,
+        interfaces,
+        routes,
+        addresses,
+        address_groups,
+        services,
+        service_groups,
+        policy,
+        nat,
+        dhcp,
+        dns,
+    } = a;
+    let objects =
+        (addresses, address_groups, services, service_groups) == (&b.addresses, &b.address_groups, &b.services, &b.service_groups);
+    let network = (zones, interfaces, routes, dhcp, dns) == (&b.zones, &b.interfaces, &b.routes, &b.dhcp, &b.dns);
+    let device = (hostname, ntp, roles) == (&b.hostname, &b.ntp, &b.roles);
+    [
+        (Area::Policy, *policy == b.policy),
+        (Area::Nat, *nat == b.nat),
+        (Area::Objects, objects),
+        (Area::Network, network),
+        (Area::Device, device),
+    ]
+    .into_iter()
+    .filter(|(_, same)| !same)
+    .map(|(area, _)| area)
+    .collect()
+}

@@ -1,5 +1,11 @@
 //! Management daemon of the Phoenix firewall.
 
+pub mod access;
+pub mod accounts;
+pub mod api;
+pub mod diff;
+pub mod first_boot;
 pub mod model;
 pub mod nft;
 pub mod store;
+pub mod system;

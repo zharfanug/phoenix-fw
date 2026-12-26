@@ -8,6 +8,7 @@ mod values;
 
 pub use values::*;
 
+use crate::access::Area;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, net::Ipv4Addr};
 
@@ -17,6 +18,8 @@ pub struct Config {
     pub hostname: HostName,
     #[serde(default)]
     pub ntp: Vec<Domain>,
+    #[serde(default)]
+    pub roles: Vec<Role>,
     #[serde(default)]
     pub zones: Vec<Zone>,
     #[serde(default)]
@@ -46,6 +49,7 @@ impl Config {
         Config {
             hostname,
             ntp: vec![],
+            roles: vec![],
             zones: vec![],
             interfaces: vec![],
             routes: vec![],
@@ -59,6 +63,16 @@ impl Config {
             dns: Dns::default(),
         }
     }
+}
+
+/// What administrators with this role may edit. `superuser` and `readonly`
+/// always exist and are not listed.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Role {
+    pub id: Id,
+    pub name: Name,
+    pub edit: BTreeSet<Area>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
