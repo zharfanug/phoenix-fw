@@ -1,0 +1,379 @@
+//! The firewall configuration.
+//!
+//! Single values are checked while reading. [`Config::problems`] then checks
+//! what depends on several items, such as references.
+
+mod check;
+mod values;
+
+pub use values::*;
+
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeSet, net::Ipv4Addr};
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    pub hostname: HostName,
+    #[serde(default)]
+    pub ntp: Vec<Domain>,
+    #[serde(default)]
+    pub zones: Vec<Zone>,
+    #[serde(default)]
+    pub interfaces: Vec<Interface>,
+    #[serde(default)]
+    pub routes: Vec<Route>,
+    #[serde(default)]
+    pub addresses: Vec<Address>,
+    #[serde(default)]
+    pub address_groups: Vec<Group>,
+    #[serde(default)]
+    pub services: Vec<Service>,
+    #[serde(default)]
+    pub service_groups: Vec<Group>,
+    #[serde(default)]
+    pub policy: Vec<Rule>,
+    #[serde(default)]
+    pub nat: Vec<NatRule>,
+    #[serde(default)]
+    pub dhcp: Vec<DhcpServer>,
+    #[serde(default)]
+    pub dns: Dns,
+}
+
+impl Config {
+    pub fn empty(hostname: HostName) -> Self {
+        Config {
+            hostname,
+            ntp: vec![],
+            zones: vec![],
+            interfaces: vec![],
+            routes: vec![],
+            addresses: vec![],
+            address_groups: vec![],
+            services: vec![],
+            service_groups: vec![],
+            policy: vec![],
+            nat: vec![],
+            dhcp: vec![],
+            dns: Dns::default(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Zone {
+    pub id: Id,
+    pub name: Name,
+}
+
+/// One virtual NIC. Without a zone it is for management: nothing is forwarded.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Interface {
+    pub name: Nic,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zone: Option<Id>,
+    pub mode: Mode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<Cidr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtu: Option<u16>,
+    /// Services of the firewall itself that hosts here may use.
+    #[serde(default)]
+    pub allow: BTreeSet<LocalService>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub comment: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Mode {
+    Static,
+    Dhcp,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LocalService {
+    Ping,
+    Https,
+    Ssh,
+    Dns,
+    Dhcp,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Route {
+    pub destination: Cidr,
+    pub gateway: Ipv4Addr,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metric: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "AddressText", into = "AddressText")]
+pub struct Address {
+    pub id: Id,
+    pub name: Name,
+    pub value: AddressValue,
+    pub tags: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum AddressValue {
+    Network(Range),
+    Range(Range),
+    /// Follows the DHCP lease of this adapter.
+    Mac(Mac),
+}
+
+/// How an address is written: a type and one text value.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AddressText {
+    id: Id,
+    name: Name,
+    r#type: AddressType,
+    value: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    tags: Vec<String>,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum AddressType {
+    Network,
+    Range,
+    Mac,
+}
+
+impl TryFrom<AddressText> for Address {
+    type Error = String;
+    fn try_from(t: AddressText) -> Result<Self, String> {
+        let value = match t.r#type {
+            AddressType::Network => {
+                let c: Cidr = if t.value.contains('/') { t.value.parse()? } else { format!("{}/32", t.value).parse()? };
+                if c != c.network() {
+                    return Err(format!("{} has host bits set, did you mean {}?", t.value, c.network()));
+                }
+                AddressValue::Network(c.range())
+            }
+            AddressType::Range => AddressValue::Range(t.value.parse()?),
+            AddressType::Mac => AddressValue::Mac(t.value.parse()?),
+        };
+        Ok(Address { id: t.id, name: t.name, value, tags: t.tags })
+    }
+}
+
+impl From<Address> for AddressText {
+    fn from(a: Address) -> Self {
+        let (r#type, value) = match a.value {
+            AddressValue::Network(r) => {
+                let len = (r.first.to_bits() ^ r.last.to_bits()).leading_zeros();
+                (AddressType::Network, if len == 32 { r.first.to_string() } else { format!("{}/{len}", r.first) })
+            }
+            AddressValue::Range(r) => (AddressType::Range, r.to_string()),
+            AddressValue::Mac(m) => (AddressType::Mac, m.to_string()),
+        };
+        AddressText { id: a.id, name: a.name, r#type, value, tags: a.tags }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Group {
+    pub id: Id,
+    pub name: Name,
+    pub members: Vec<Id>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Service {
+    pub id: Id,
+    pub name: Name,
+    pub protocol: Protocol,
+    /// Missing means all ports.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ports: Option<Ports>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Protocol {
+    Tcp,
+    Udp,
+    Icmp,
+}
+
+/// What a rule field matches, written as `["any"]` or a list of ids.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "Vec<String>", into = "Vec<String>")]
+pub enum Match {
+    Any,
+    Only(Vec<Id>),
+}
+
+impl Match {
+    pub fn ids(&self) -> &[Id] {
+        match self {
+            Match::Any => &[],
+            Match::Only(v) => v,
+        }
+    }
+}
+
+impl TryFrom<Vec<String>> for Match {
+    type Error = String;
+    fn try_from(v: Vec<String>) -> Result<Self, String> {
+        match v.as_slice() {
+            [] => Err("a rule field is empty, use \"any\" to match everything".into()),
+            [one] if one == "any" => Ok(Match::Any),
+            _ => v.into_iter().map(Id::try_from).collect::<Result<_, _>>().map(Match::Only),
+        }
+    }
+}
+
+impl From<Match> for Vec<String> {
+    fn from(m: Match) -> Self {
+        match m {
+            Match::Any => vec!["any".into()],
+            Match::Only(v) => v.into_iter().map(String::from).collect(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Action {
+    Allow,
+    Deny,
+    Reject,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Rule {
+    pub id: Id,
+    pub name: Name,
+    #[serde(default)]
+    pub disabled: bool,
+    pub from: Match,
+    pub to: Match,
+    pub source: Match,
+    pub destination: Match,
+    pub services: Match,
+    pub action: Action,
+    #[serde(default)]
+    pub log: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub comment: String,
+}
+
+/// Matches addresses as they are before translation.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NatRule {
+    pub id: Id,
+    pub name: Name,
+    #[serde(default)]
+    pub disabled: bool,
+    pub from: Match,
+    /// Only for source translation: the way out is unknown before routing.
+    pub to: Match,
+    pub source: Match,
+    pub destination: Match,
+    pub services: Match,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snat: Option<Snat>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dnat: Option<Ipv4Addr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dnat_port: Option<u16>,
+}
+
+/// New source address: `interface` or a fixed address.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub enum Snat {
+    Interface,
+    Fixed(Ipv4Addr),
+}
+
+impl TryFrom<String> for Snat {
+    type Error = String;
+    fn try_from(s: String) -> Result<Self, String> {
+        if s == "interface" {
+            return Ok(Snat::Interface);
+        }
+        s.parse().map(Snat::Fixed).map_err(|_| format!("{s:?} is neither \"interface\" nor an IPv4 address"))
+    }
+}
+
+impl From<Snat> for String {
+    fn from(s: Snat) -> String {
+        match s {
+            Snat::Interface => "interface".into(),
+            Snat::Fixed(a) => a.to_string(),
+        }
+    }
+}
+
+/// Leases for one interface. Gateway and DNS default to the firewall.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DhcpServer {
+    pub interface: Nic,
+    #[serde(default)]
+    pub ranges: Vec<Range>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway: Option<Ipv4Addr>,
+    #[serde(default)]
+    pub dns: Vec<Ipv4Addr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain: Option<Domain>,
+    #[serde(default = "default_lease")]
+    pub lease_seconds: u32,
+    #[serde(default)]
+    pub reservations: Vec<Reservation>,
+}
+
+fn default_lease() -> u32 {
+    3600
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Reservation {
+    pub mac: Mac,
+    pub ip: Ipv4Addr,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hostname: Option<HostName>,
+}
+
+/// The resolver. Without forwarders it asks the root servers itself.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Dns {
+    pub forwarders: Vec<Ipv4Addr>,
+    /// Domains that other servers answer.
+    pub zones: Vec<DnsZone>,
+    pub records: Vec<DnsRecord>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DnsZone {
+    pub domain: Domain,
+    pub servers: Vec<Ipv4Addr>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DnsRecord {
+    pub name: Domain,
+    pub ip: Ipv4Addr,
+}

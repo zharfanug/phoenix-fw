@@ -3,3 +3,4 @@
 !.gitmodules
 .env
 *.code-workspace
+build/

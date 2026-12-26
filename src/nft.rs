@@ -1,0 +1,239 @@
+//! Turns a configuration into an nftables ruleset.
+//!
+//! Security rules see addresses and ports as the client sent them, before NAT,
+//! and the zones the packet really passes through.
+
+use crate::model::*;
+use std::{
+    collections::{BTreeSet, HashMap, HashSet},
+    fmt::Write,
+    net::Ipv4Addr,
+};
+
+/// NFLOG group that receives logged sessions.
+pub const LOG_GROUP: u16 = 1;
+
+/// Facts that are not configuration.
+#[derive(Default)]
+pub struct Live {
+    /// Current addresses of MAC objects, by object id.
+    pub members: HashMap<Id, BTreeSet<Ipv4Addr>>,
+    /// Adapters missing from this machine. The fast path cannot name them, and
+    /// one missing adapter must not stop every rule from loading.
+    pub missing: HashSet<Nic>,
+}
+
+/// Name of the nftables set that holds the addresses of a MAC object.
+pub fn dynamic_set(id: &Id) -> String {
+    format!("dyn_{id}")
+}
+
+/// Renders a ruleset that replaces the previous one in a single step. The
+/// configuration must have no [`Config::problems`].
+pub fn render(c: &Config, live: &Live) -> String {
+    let mut o = String::from(PREAMBLE);
+    let r = Renderer { c };
+    for a in &c.addresses {
+        if matches!(a.value, AddressValue::Mac(_)) {
+            let now = live.members.get(&a.id).filter(|m| !m.is_empty());
+            let now = now.map(|m| format!(" elements = {{ {} }};", join(m))).unwrap_or_default();
+            line(&mut o, format_args!("set {} {{ type ipv4_addr;{now} }}", dynamic_set(&a.id)));
+        }
+    }
+    for x in &c.policy {
+        line(&mut o, format_args!("counter rule_{} {{}}", x.id));
+    }
+    line(&mut o, format_args!("counter default_deny {{}}"));
+    let fast: Vec<_> = c.interfaces.iter().filter(|i| i.zone.is_some() && !live.missing.contains(&i.name)).map(|i| &i.name).collect();
+    if !fast.is_empty() {
+        line(&mut o, format_args!("flowtable fast {{ hook ingress priority filter; devices = {}; }}", nics(&fast)));
+    }
+    r.input(&mut o);
+    r.forward(&mut o, !fast.is_empty());
+    r.nat(&mut o);
+    o.push_str("}\n");
+    o
+}
+
+/// The empty table before `delete` makes the first load work too.
+const PREAMBLE: &str = r#"table ip6 phoenix {}
+delete table ip6 phoenix
+table ip6 phoenix {
+	chain input { type filter hook input priority filter; policy drop; iifname "lo" accept; }
+	chain forward { type filter hook forward priority filter; policy drop; }
+	chain output { type filter hook output priority filter; policy drop; oifname "lo" accept; }
+}
+table ip phoenix {}
+delete table ip phoenix
+table ip phoenix {
+"#;
+
+struct Renderer<'a> {
+    c: &'a Config,
+}
+
+impl Renderer<'_> {
+    fn input(&self, o: &mut String) {
+        line(o, format_args!("chain input {{\n\t\ttype filter hook input priority filter; policy drop;"));
+        rule(o, "ct state established,related accept");
+        rule(o, "ct state invalid drop");
+        rule(o, "iifname \"lo\" accept");
+        for i in &self.c.interfaces {
+            if i.mode == Mode::Dhcp {
+                rule(o, &format!("iifname \"{}\" udp sport 67 udp dport 68 accept", i.name));
+            }
+            for s in &i.allow {
+                let m = match s {
+                    LocalService::Ping => "icmp type echo-request",
+                    LocalService::Https => "tcp dport 443",
+                    LocalService::Ssh => "tcp dport 22",
+                    LocalService::Dns => "meta l4proto { tcp, udp } th dport 53",
+                    LocalService::Dhcp => "udp dport 67",
+                };
+                rule(o, &format!("iifname \"{}\" {m} accept", i.name));
+            }
+        }
+        line(o, format_args!("}}"));
+    }
+
+    fn forward(&self, o: &mut String, fast: bool) {
+        line(o, format_args!("chain forward {{\n\t\ttype filter hook forward priority filter; policy drop;"));
+        if fast {
+            rule(o, "ct state established meta l4proto { tcp, udp } flow add @fast");
+        }
+        rule(o, "ct state established,related accept");
+        rule(o, "ct state invalid drop");
+        for x in self.c.policy.iter().filter(|x| !x.disabled) {
+            let (word, verdict) = match x.action {
+                Action::Allow => ("allow", "accept"),
+                Action::Deny => ("deny", "drop"),
+                Action::Reject => ("reject", "reject with icmp type admin-prohibited"),
+            };
+            let log = if x.log { format!("log prefix \"{word}:{}\" group {LOG_GROUP} ", x.id) } else { String::new() };
+            for m in self.matches(&x.from, &x.to, &x.source, &x.destination, &x.services) {
+                rule(o, &format!("{m}counter name rule_{} {log}{verdict}", x.id));
+            }
+        }
+        for z in &self.c.zones {
+            let own = self.nics_in(&z.id);
+            if !own.is_empty() {
+                rule(o, &format!("iifname {0} oifname {0} accept", nics(&own)));
+            }
+        }
+        rule(o, &format!("counter name default_deny log prefix \"deny:default\" group {LOG_GROUP} drop"));
+        line(o, format_args!("}}"));
+    }
+
+    fn nat(&self, o: &mut String) {
+        let active = || self.c.nat.iter().filter(|x| !x.disabled);
+        line(o, format_args!("chain prerouting {{\n\t\ttype nat hook prerouting priority dstnat;"));
+        for x in active() {
+            let Some(to) = x.dnat else { continue };
+            let port = x.dnat_port.map(|p| format!(":{p}")).unwrap_or_default();
+            for m in self.matches(&x.from, &Match::Any, &x.source, &x.destination, &x.services) {
+                rule(o, &format!("{m}dnat to {to}{port}"));
+            }
+        }
+        line(o, format_args!("}}"));
+        line(o, format_args!("chain postrouting {{\n\t\ttype nat hook postrouting priority srcnat;"));
+        for x in active() {
+            let to = match x.snat {
+                None => continue,
+                Some(Snat::Interface) => "masquerade".into(),
+                Some(Snat::Fixed(a)) => format!("snat to {a}"),
+            };
+            for m in self.matches(&x.from, &x.to, &x.source, &x.destination, &x.services) {
+                rule(o, &format!("{m}{to}"));
+            }
+        }
+        line(o, format_args!("}}"));
+    }
+
+    /// One rule can need several nftables rules, since fixed addresses, dynamic
+    /// sets and protocols cannot share one expression. Each result ends with a
+    /// space. An empty list means the rule can never match.
+    fn matches(&self, from: &Match, to: &Match, src: &Match, dst: &Match, svc: &Match) -> Vec<String> {
+        let (Some(i), Some(e)) = (self.zones("iifname", from), self.zones("oifname", to)) else { return vec![] };
+        let mut out = Vec::new();
+        for s in self.addresses("saddr", src) {
+            for d in self.addresses("daddr", dst) {
+                for p in self.services(svc) {
+                    out.push(format!("{i}{e}{s}{d}{p}"));
+                }
+            }
+        }
+        out
+    }
+
+    fn nics_in(&self, zone: &Id) -> Vec<&Nic> {
+        self.c.interfaces.iter().filter(|i| i.zone.as_ref() == Some(zone)).map(|i| &i.name).collect()
+    }
+
+    /// `None` when the zones have no interface: "nothing", never "everything".
+    fn zones(&self, key: &str, m: &Match) -> Option<String> {
+        let Match::Only(ids) = m else { return Some(String::new()) };
+        let all: Vec<_> = ids.iter().flat_map(|z| self.nics_in(z)).collect();
+        (!all.is_empty()).then(|| format!("{key} {} ", nics(&all)))
+    }
+
+    fn addresses(&self, key: &str, m: &Match) -> Vec<String> {
+        let Match::Only(ids) = m else { return vec![String::new()] };
+        let ids = expand(ids, &self.c.address_groups);
+        let (mut fixed, mut out) = (Vec::new(), Vec::new());
+        for a in self.c.addresses.iter().filter(|a| ids.contains(&a.id)) {
+            match a.value {
+                AddressValue::Network(r) | AddressValue::Range(r) => fixed.push(r),
+                AddressValue::Mac(_) => out.push(format!("ct original ip {key} @{} ", dynamic_set(&a.id))),
+            }
+        }
+        if !fixed.is_empty() {
+            out.push(format!("ct original ip {key} {{ {} }} ", join(merge_ranges(fixed))));
+        }
+        out
+    }
+
+    fn services(&self, m: &Match) -> Vec<String> {
+        let Match::Only(ids) = m else { return vec![String::new()] };
+        let ids = expand(ids, &self.c.service_groups);
+        let mut out = Vec::new();
+        for s in self.c.services.iter().filter(|s| ids.contains(&s.id)) {
+            let proto = match s.protocol {
+                Protocol::Tcp => "tcp",
+                Protocol::Udp => "udp",
+                Protocol::Icmp => "icmp",
+            };
+            let ports = s.ports.as_ref().map(|p| format!("ct original proto-dst {{ {p} }} ")).unwrap_or_default();
+            out.push(format!("meta l4proto {proto} {ports}"));
+        }
+        out
+    }
+}
+
+/// Replaces groups, also nested ones, with everything they contain.
+fn expand(ids: &[Id], groups: &[Group]) -> HashSet<Id> {
+    let mut out = HashSet::new();
+    let mut todo: Vec<&Id> = ids.iter().collect();
+    while let Some(id) = todo.pop() {
+        if out.insert(id.clone()) {
+            todo.extend(groups.iter().filter(|g| g.id == *id).flat_map(|g| &g.members));
+        }
+    }
+    out
+}
+
+fn line(o: &mut String, a: std::fmt::Arguments) {
+    // Writing to a String cannot fail.
+    let _ = writeln!(o, "\t{a}");
+}
+
+fn rule(o: &mut String, s: &str) {
+    line(o, format_args!("\t{s}"));
+}
+
+fn join<T: ToString>(items: impl IntoIterator<Item = T>) -> String {
+    items.into_iter().map(|x| x.to_string()).collect::<Vec<_>>().join(", ")
+}
+
+fn nics(names: &[&Nic]) -> String {
+    format!("{{ {} }}", join(names.iter().map(|n| format!("\"{n}\""))))
+}

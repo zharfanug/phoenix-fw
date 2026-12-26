@@ -1,0 +1,323 @@
+use super::*;
+use std::collections::{HashMap, HashSet};
+
+impl Config {
+    /// Returns every problem that prevents a commit, in plain words.
+    pub fn problems(&self) -> Vec<String> {
+        let mut p = Vec::new();
+        let zones = unique("zone", self.zones.iter().map(|z| (&z.id, &z.name)), &mut p);
+        // Groups share ids with what they contain, so rules can use either.
+        let addresses = unique(
+            "address",
+            self.addresses.iter().map(|a| (&a.id, &a.name)).chain(self.address_groups.iter().map(|g| (&g.id, &g.name))),
+            &mut p,
+        );
+        let services = unique(
+            "service",
+            self.services.iter().map(|s| (&s.id, &s.name)).chain(self.service_groups.iter().map(|g| (&g.id, &g.name))),
+            &mut p,
+        );
+        unique("rule", self.policy.iter().map(|r| (&r.id, &r.name)), &mut p);
+        unique("NAT rule", self.nat.iter().map(|r| (&r.id, &r.name)), &mut p);
+
+        self.check_interfaces(&zones, &mut p);
+        self.check_routes(&mut p);
+        self.check_objects(&mut p);
+        check_groups(&self.address_groups, &addresses, &mut p);
+        check_groups(&self.service_groups, &services, &mut p);
+
+        for r in &self.policy {
+            let w = format!("rule \"{}\"", r.name);
+            known(
+                &w,
+                [(&r.from, &zones), (&r.to, &zones), (&r.source, &addresses), (&r.destination, &addresses), (&r.services, &services)],
+                &mut p,
+            );
+        }
+        for r in &self.nat {
+            let w = format!("NAT rule \"{}\"", r.name);
+            known(
+                &w,
+                [(&r.from, &zones), (&r.to, &zones), (&r.source, &addresses), (&r.destination, &addresses), (&r.services, &services)],
+                &mut p,
+            );
+            self.check_nat(&w, r, &mut p);
+        }
+        self.check_dhcp(&mut p);
+        self.check_dns(&mut p);
+        p
+    }
+
+    fn check_interfaces(&self, zones: &HashSet<&Id>, p: &mut Vec<String>) {
+        let mut names = HashSet::new();
+        let mut nets: Vec<(&Nic, Range)> = Vec::new();
+        for i in &self.interfaces {
+            if !names.insert(&i.name) {
+                p.push(format!("interface {}: listed twice", i.name));
+            }
+            if let Some(z) = i.zone.as_ref().filter(|z| !zones.contains(z)) {
+                p.push(format!("interface {}: unknown zone {z}", i.name));
+            }
+            if i.mtu.is_some_and(|m| !(576..=9216).contains(&m)) {
+                p.push(format!("interface {}: MTU must be 576 to 9216", i.name));
+            }
+            match (i.mode, i.address) {
+                (Mode::Static, None) => p.push(format!("interface {}: a fixed address is missing", i.name)),
+                (Mode::Dhcp, Some(_)) => p.push(format!("interface {}: has an address although it uses DHCP", i.name)),
+                (Mode::Dhcp, None) => {}
+                (Mode::Static, Some(a)) => {
+                    let net = a.range();
+                    if a.len < 31 && (a.addr == net.first || a.addr == net.last) {
+                        p.push(format!("interface {}: {a} is the network or broadcast address", i.name));
+                    }
+                    for (other, _) in nets.iter().filter(|(_, n)| n.overlaps(net)) {
+                        p.push(format!("interface {}: network overlaps {other}", i.name));
+                    }
+                    nets.push((&i.name, net));
+                }
+            }
+        }
+    }
+
+    fn check_routes(&self, p: &mut Vec<String>) {
+        let mut seen = HashSet::new();
+        // The network of a DHCP interface is only known at run time.
+        let any_dhcp = self.interfaces.iter().any(|i| i.mode == Mode::Dhcp);
+        for r in &self.routes {
+            if r.destination != r.destination.network() {
+                p.push(format!("route {}: did you mean {}?", r.destination, r.destination.network()));
+            }
+            if !seen.insert((r.destination.to_string(), r.metric)) {
+                p.push(format!("route {}: listed twice with the same metric", r.destination));
+            }
+            if self.interfaces.iter().any(|i| i.address.is_some_and(|a| a.addr == r.gateway)) {
+                p.push(format!("route {}: the gateway is this firewall", r.destination));
+            } else if self.interface_for(r.gateway).is_none() && !any_dhcp {
+                p.push(format!("route {}: gateway {} is on no connected network", r.destination, r.gateway));
+            }
+        }
+    }
+
+    /// The interface with a fixed address in the same network as `a`.
+    pub fn interface_for(&self, a: Ipv4Addr) -> Option<&Interface> {
+        self.interfaces.iter().find(|i| i.address.is_some_and(|c| c.range().contains(a)))
+    }
+
+    fn check_objects(&self, p: &mut Vec<String>) {
+        let mut macs = HashMap::new();
+        for a in &self.addresses {
+            if let AddressValue::Mac(m) = a.value
+                && let Some(other) = macs.insert(m, &a.name)
+            {
+                p.push(format!("address \"{}\": same MAC as \"{other}\"", a.name));
+            }
+        }
+        for s in &self.services {
+            if s.protocol == Protocol::Icmp && s.ports.is_some() {
+                p.push(format!("service \"{}\": ICMP has no ports", s.name));
+            }
+        }
+    }
+
+    fn check_nat(&self, w: &str, r: &NatRule, p: &mut Vec<String>) {
+        if r.snat.is_none() && r.dnat.is_none() {
+            p.push(format!("{w}: translates nothing"));
+        }
+        if r.dnat.is_some() && r.destination == Match::Any {
+            p.push(format!("{w}: needs a specific destination to translate"));
+        }
+        if let Some(port) = r.dnat_port {
+            let one = match r.services.ids() {
+                [id] => self.services.iter().any(|s| s.id == *id && s.protocol != Protocol::Icmp),
+                _ => false,
+            };
+            if port == 0 || r.dnat.is_none() || !one {
+                p.push(format!("{w}: a new port needs a new destination and exactly one TCP or UDP service"));
+            }
+        }
+    }
+
+    fn check_dhcp(&self, p: &mut Vec<String>) {
+        let mut seen = HashSet::new();
+        for d in &self.dhcp {
+            let w = format!("DHCP on {}", d.interface);
+            if !seen.insert(&d.interface) {
+                p.push(format!("{w}: listed twice"));
+            }
+            let Some(own) = self.interfaces.iter().find(|i| i.name == d.interface).and_then(|i| i.address) else {
+                p.push(format!("{w}: the interface needs a fixed address"));
+                continue;
+            };
+            if !(120..=31_536_000).contains(&d.lease_seconds) {
+                p.push(format!("{w}: lease time must be 120 seconds to 1 year"));
+            }
+            if d.ranges.is_empty() && d.reservations.is_empty() {
+                p.push(format!("{w}: has nothing to hand out"));
+            }
+            for (n, r) in d.ranges.iter().enumerate() {
+                if !own.range().covers(*r) {
+                    p.push(format!("{w}: {r} is outside {}", own.network()));
+                }
+                if r.contains(own.addr) {
+                    p.push(format!("{w}: {r} contains the firewall address"));
+                }
+                if d.ranges[..n].iter().any(|o| o.overlaps(*r)) {
+                    p.push(format!("{w}: {r} overlaps another range"));
+                }
+            }
+            let (mut macs, mut ips) = (HashSet::new(), HashSet::new());
+            for r in &d.reservations {
+                if !macs.insert(r.mac) {
+                    p.push(format!("{w}: {} is reserved twice", r.mac));
+                }
+                if !ips.insert(r.ip) {
+                    p.push(format!("{w}: {} is reserved twice", r.ip));
+                }
+                if !own.range().contains(r.ip) || r.ip == own.addr {
+                    p.push(format!("{w}: {} cannot be reserved in {}", r.ip, own.network()));
+                }
+            }
+        }
+    }
+
+    fn check_dns(&self, p: &mut Vec<String>) {
+        let mut seen = HashSet::new();
+        for z in &self.dns.zones {
+            if z.servers.is_empty() {
+                p.push(format!("DNS zone {}: has no servers", z.domain));
+            }
+            if !seen.insert(z.domain.to_string().to_lowercase()) {
+                p.push(format!("DNS zone {}: listed twice", z.domain));
+            }
+        }
+    }
+}
+
+fn unique<'a>(kind: &str, items: impl Iterator<Item = (&'a Id, &'a Name)>, p: &mut Vec<String>) -> HashSet<&'a Id> {
+    let (mut ids, mut names) = (HashSet::new(), HashSet::new());
+    for (id, name) in items {
+        if !ids.insert(id) {
+            p.push(format!("{kind} \"{name}\": id {id} is used twice"));
+        }
+        if !names.insert(name.to_string().to_lowercase()) {
+            p.push(format!("{kind} \"{name}\": name is used twice"));
+        }
+    }
+    ids
+}
+
+fn known<const N: usize>(w: &str, fields: [(&Match, &HashSet<&Id>); N], p: &mut Vec<String>) {
+    for (m, ids) in fields {
+        for id in m.ids().iter().filter(|id| !ids.contains(id)) {
+            p.push(format!("{w}: refers to unknown {id}"));
+        }
+    }
+}
+
+fn check_groups(groups: &[Group], ids: &HashSet<&Id>, p: &mut Vec<String>) {
+    let by_id: HashMap<&Id, &Group> = groups.iter().map(|g| (&g.id, g)).collect();
+    for g in groups {
+        if g.members.is_empty() {
+            p.push(format!("group \"{}\": is empty", g.name));
+        }
+        for m in g.members.iter().filter(|m| !ids.contains(m)) {
+            p.push(format!("group \"{}\": unknown member {m}", g.name));
+        }
+        let (mut todo, mut seen) = (g.members.iter().collect::<Vec<_>>(), HashSet::new());
+        while let Some(id) = todo.pop() {
+            if *id == g.id {
+                p.push(format!("group \"{}\": contains itself", g.name));
+                break;
+            }
+            if seen.insert(id) {
+                todo.extend(by_id.get(id).into_iter().flat_map(|g| &g.members));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    fn base() -> Value {
+        json!({
+            "hostname": "fw1",
+            "zones": [{"id": "lan", "name": "LAN"}, {"id": "wan", "name": "WAN"}],
+            "interfaces": [
+                {"name": "eth0", "zone": "wan", "mode": "static", "address": "198.51.100.1/24"},
+                {"name": "eth1", "zone": "lan", "mode": "static", "address": "10.1.0.1/24", "allow": ["ping", "dns"]}
+            ],
+            "routes": [{"destination": "0.0.0.0/0", "gateway": "198.51.100.254"}],
+            "addresses": [{"id": "web", "name": "Web", "type": "network", "value": "10.1.0.10"},
+                          {"id": "vm", "name": "VM", "type": "mac", "value": "00:50:56:00:00:01"}],
+            "address_groups": [{"id": "grp", "name": "Group", "members": ["web"]}],
+            "services": [{"id": "http", "name": "HTTP", "protocol": "tcp", "ports": "80"}],
+            "policy": [{"id": "r1", "name": "Out", "from": ["lan"], "to": ["wan"], "source": ["any"], "destination": ["any"], "services": ["any"], "action": "allow"}],
+            "nat": [{"id": "n1", "name": "Out", "from": ["lan"], "to": ["wan"], "source": ["any"], "destination": ["any"], "services": ["any"], "snat": "interface"}],
+            "dhcp": [{"interface": "eth1", "ranges": ["10.1.0.100-10.1.0.200"]}]
+        })
+    }
+
+    #[test]
+    fn accepts_and_round_trips() {
+        let c: Config = serde_json::from_value(base()).unwrap();
+        assert_eq!(c.problems(), Vec::<String>::new());
+        let again: Config = serde_json::from_value(serde_json::to_value(&c).unwrap()).unwrap();
+        assert_eq!(c, again);
+    }
+
+    /// Each edit must fail, either while reading or in the later check.
+    #[test]
+    fn rejects() {
+        let cases = [
+            ("/hostname", json!("a b"), "host name"),
+            ("/zones/1/id", json!("lan"), "used twice"),
+            ("/zones/1/name", json!("lan"), "name is used twice"),
+            ("/interfaces/0/zone", json!("nope"), "unknown zone"),
+            ("/interfaces/0/name", json!("eth1"), "listed twice"),
+            ("/interfaces/1/address", json!("198.51.100.9/25"), "overlaps"),
+            ("/interfaces/1/address", json!("10.1.0.0/24"), "network or broadcast"),
+            ("/interfaces/1/address", json!(null), "missing"),
+            ("/interfaces/1/mode", json!("dhcp"), "uses DHCP"),
+            ("/routes/0/gateway", json!("192.0.2.1"), "no connected network"),
+            ("/routes/0/gateway", json!("198.51.100.1"), "is this firewall"),
+            ("/addresses/0/value", json!("10.1.0.5/24"), "host bits"),
+            ("/addresses/0/id", json!("vm"), "used twice"),
+            ("/address_groups/0/members", json!(["grp"]), "contains itself"),
+            ("/address_groups/0/members", json!([]), "is empty"),
+            ("/policy/0/source", json!(["nope"]), "unknown nope"),
+            ("/policy/0/source", json!([]), "is empty"),
+            ("/policy/0/source", json!(["any", "web"]), "valid id"),
+            ("/policy/0/action", json!("ok"), "unknown variant"),
+            ("/nat/0/snat", json!(null), "translates nothing"),
+            ("/nat/0/snat", json!("eth0"), "neither"),
+            ("/dhcp/0/ranges", json!(["10.9.0.1-10.9.0.2"]), "outside"),
+            ("/dhcp/0/ranges", json!(["10.1.0.1-10.1.0.9"]), "firewall address"),
+            ("/dhcp/0/ranges", json!([]), "nothing to hand out"),
+            ("/dhcp/0/interface", json!("eth9"), "fixed address"),
+        ];
+        for (path, value, want) in cases {
+            let mut v = base();
+            *v.pointer_mut(path).unwrap() = value.clone();
+            let got = match serde_json::from_value::<Config>(v) {
+                Ok(c) => c.problems().join("\n"),
+                Err(e) => e.to_string(),
+            };
+            assert!(got.contains(want), "{path} = {value}: wanted {want:?}, got {got:?}");
+        }
+    }
+
+    #[test]
+    fn rejects_nat_that_cannot_work() {
+        let mut v = base();
+        v["nat"][0]["dnat"] = json!("10.1.0.10");
+        v["nat"][0]["dnat_port"] = json!(8080);
+        let p = serde_json::from_value::<Config>(v).unwrap().problems();
+        assert_eq!(p.len(), 2, "{p:?}");
+        let mut v = base();
+        v["typo"] = json!(1);
+        assert!(serde_json::from_value::<Config>(v).is_err());
+    }
+}
