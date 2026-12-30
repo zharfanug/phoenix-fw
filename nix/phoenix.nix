@@ -1,0 +1,193 @@
+# The firewall as a NixOS module, without disks or boot loader.
+#
+# phoenixd owns the network, rules and service settings at run time. NixOS only
+# provides the programs, the units and a closed firewall until phoenixd is up.
+{ config, lib, pkgs, ... }:
+let
+  cfg = config.services.phoenix;
+  hardening = {
+    NoNewPrivileges = true;
+    PrivateTmp = true;
+    ProtectHome = true;
+    ProtectSystem = "strict";
+    ProtectKernelModules = true;
+    ProtectKernelTunables = true;
+    ProtectControlGroups = true;
+    RestrictSUIDSGID = true;
+    LockPersonality = true;
+    MemoryDenyWriteExecute = true;
+    SystemCallArchitectures = "native";
+  };
+  # phoenixd starts these once their settings exist.
+  service = { description, command, user, capabilities, writable }: {
+    inherit description;
+    after = [ "network.target" ];
+    unitConfig.StartLimitIntervalSec = 0;
+    serviceConfig = hardening // {
+      ExecStart = command;
+      User = user;
+      Group = user;
+      AmbientCapabilities = capabilities;
+      CapabilityBoundingSet = capabilities;
+      ReadWritePaths = writable;
+      Restart = "on-failure";
+      RestartSec = 2;
+    };
+  };
+in
+{
+  options.services.phoenix = {
+    package = lib.mkOption {
+      type = lib.types.package;
+      description = "The phoenixd package.";
+    };
+    web = lib.mkOption {
+      type = lib.types.package;
+      description = "The files of the web interface.";
+    };
+  };
+
+  config = {
+    networking = {
+      hostName = "";
+      useDHCP = false;
+      useNetworkd = true;
+      firewall.enable = false;
+      nftables.enable = false;
+      resolvconf.enable = false;
+    };
+    environment.etc."resolv.conf".text = "nameserver 127.0.0.1\n";
+    services.resolved.enable = false;
+    services.timesyncd.enable = false;
+    systemd.network.wait-online.enable = false;
+
+    boot.kernelModules = [ "nf_conntrack" "nf_flow_table" "nfnetlink_log" ];
+    boot.kernel.sysctl = {
+      "net.ipv4.ip_forward" = true;
+      "net.ipv4.conf.all.rp_filter" = 1;
+      "net.ipv4.conf.default.rp_filter" = 1;
+      "net.ipv4.conf.all.accept_redirects" = false;
+      "net.ipv4.conf.default.accept_redirects" = false;
+      "net.ipv4.conf.all.send_redirects" = false;
+      "net.ipv4.conf.default.send_redirects" = false;
+      "net.ipv4.conf.all.accept_source_route" = false;
+      # Answer ARP only for addresses of the interface that was asked.
+      "net.ipv4.conf.all.arp_ignore" = 1;
+      "net.ipv4.conf.all.arp_announce" = 2;
+      "net.ipv4.tcp_syncookies" = true;
+      "net.netfilter.nf_conntrack_max" = 262144;
+      # Never adopt connections whose start was not seen.
+      "net.netfilter.nf_conntrack_tcp_loose" = false;
+    };
+
+    users.groups = { kea = { }; unbound = { }; chrony = { }; };
+    users.users = {
+      kea = { isSystemUser = true; group = "kea"; };
+      unbound = { isSystemUser = true; group = "unbound"; };
+      chrony = { isSystemUser = true; group = "chrony"; };
+      # phoenixd sets the password at first boot.
+      admin = { isNormalUser = true; extraGroups = [ "wheel" ]; };
+      root.hashedPassword = lib.mkDefault "!";
+    };
+
+    services.openssh = {
+      enable = true;
+      authorizedKeysFiles = lib.mkForce [ "/var/lib/phoenix-ssh/%u" ];
+      settings = {
+        PasswordAuthentication = false;
+        KbdInteractiveAuthentication = false;
+        PermitRootLogin = "no";
+        AllowUsers = [ "admin" ];
+      };
+    };
+
+    systemd.tmpfiles.rules = [
+      "d /var/lib/phoenix-ssh 0755 root root -"
+      "d /run/systemd/network 0755 root root -"
+      "d /var/lib/kea 0750 kea kea -"
+      "d /run/phoenix-kea 0750 kea kea -"
+      "d /var/lib/chrony 0750 chrony chrony -"
+      "d /run/phoenix-unbound 0750 unbound unbound -"
+      "d /var/lib/unbound 0750 unbound unbound -"
+      "C /var/lib/unbound/root.key 0640 unbound unbound - ${pkgs.dns-root-data}/root.key"
+    ];
+
+    systemd.services = {
+      phoenix-closed = {
+        description = "Block all traffic until the policy is loaded";
+        wantedBy = [ "sysinit.target" ];
+        wants = [ "network-pre.target" ];
+        before = [ "network-pre.target" "sysinit.target" "shutdown.target" ];
+        after = [ "systemd-modules-load.service" ];
+        conflicts = [ "shutdown.target" ];
+        unitConfig.DefaultDependencies = false;
+        # Restarting it on an upgrade would replace the live policy.
+        restartIfChanged = false;
+        serviceConfig = {
+          Type = "oneshot";
+          RemainAfterExit = true;
+          ExecStart = "${lib.getExe pkgs.nftables} -f ${pkgs.runCommand "closed.nft" { } "${lib.getExe cfg.package} closed-rules > $out"}";
+        };
+      };
+
+      phoenixd = {
+        description = "Phoenix FW management";
+        wantedBy = [ "multi-user.target" ];
+        requires = [ "phoenix-closed.service" ];
+        after = [ "phoenix-closed.service" "systemd-networkd.service" "systemd-tmpfiles-setup.service" "vmware.service" ];
+        path = with pkgs; [ iproute2 kea nettools nftables open-vm-tools-headless shadow systemd unbound util-linux ];
+        environment = {
+          PHOENIX_WEB = "${cfg.web}";
+          KEA_LOCKFILE_DIR = "/run/phoenix";
+          KEA_PIDFILE_DIR = "/run/phoenix";
+          KEA_DHCP_DATA_DIR = "/var/lib/kea";
+        };
+        serviceConfig = {
+          ExecStart = "${lib.getExe cfg.package} serve";
+          Restart = "on-failure";
+          RestartSec = 5;
+          StateDirectory = "phoenix";
+          StateDirectoryMode = "0700";
+          RuntimeDirectory = "phoenix";
+          RuntimeDirectoryMode = "0755";
+          RuntimeDirectoryPreserve = true;
+          UMask = "0077";
+        };
+      };
+
+      phoenix-kea = lib.recursiveUpdate (service {
+        description = "DHCP server";
+        command = "${pkgs.kea}/bin/kea-dhcp4 -c /run/phoenix/kea-dhcp4.conf";
+        user = "kea";
+        capabilities = [ "CAP_NET_BIND_SERVICE" "CAP_NET_RAW" ];
+        writable = [ "/var/lib/kea" "/run/phoenix-kea" ];
+      }) {
+        environment = {
+          KEA_LOCKFILE_DIR = "/run/phoenix-kea";
+          KEA_PIDFILE_DIR = "/run/phoenix-kea";
+          KEA_DHCP_DATA_DIR = "/var/lib/kea";
+        };
+      };
+
+      phoenix-unbound = service {
+        description = "DNS resolver";
+        command = "${pkgs.unbound}/bin/unbound -d -p -c /run/phoenix/unbound.conf";
+        user = "unbound";
+        capabilities = [ "CAP_NET_BIND_SERVICE" ];
+        writable = [ "/var/lib/unbound" "/run/phoenix-unbound" ];
+      };
+
+      phoenix-chrony = service {
+        description = "Time synchronisation";
+        command = "${pkgs.chrony}/bin/chronyd -d -U -f /run/phoenix/chrony.conf";
+        user = "chrony";
+        capabilities = [ "CAP_SYS_TIME" ];
+        writable = [ "/var/lib/chrony" ];
+      };
+    };
+
+    environment.systemPackages = with pkgs; [ conntrack-tools dnsutils nftables tcpdump ];
+    documentation.enable = false;
+    system.stateVersion = "26.11";
+  };
+}

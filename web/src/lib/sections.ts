@@ -1,0 +1,243 @@
+import { session, type Area, type Item } from "./state.svelte";
+
+export type Option = [value: string, label: string];
+interface Base {
+  key: string;
+  label: string;
+  hint?: string;
+  required?: boolean;
+  /** Not shown in the table. */
+  detail?: boolean;
+}
+export type Field = Base &
+  (
+    | { type: "text" | "number" | "password" | "flag" | "lines" }
+    | { type: "pick"; options: () => Option[] }
+    | { type: "many"; options: () => Option[]; any?: boolean }
+    /** Small objects, one per line, columns separated by spaces. */
+    | { type: "rows"; columns: string[]; list?: string }
+  );
+
+export interface Section {
+  tab: string;
+  title: string;
+  area: Area;
+  fields: Field[];
+  /** Starting values. Missing for sections that are a single form. */
+  fresh?: Item;
+  /** Items have a permanent id. */
+  id?: boolean;
+  ordered?: boolean;
+}
+
+const items = (key: string): Item[] => session.config[key] ?? [];
+const named = (...keys: string[]) => () => keys.flatMap(items).map((x): Option => [x.id, x.name]);
+const same = (...values: string[]) => () => values.map((v): Option => [v, v]);
+const zones = named("zones");
+const addresses = named("addresses", "address_groups");
+const services = named("services", "service_groups");
+
+const name: Field = { key: "name", label: "Name", type: "text", required: true };
+const disabled: Field = { key: "disabled", label: "Disabled", type: "flag", detail: true };
+const comment: Field = { key: "comment", label: "Comment", type: "text", detail: true };
+const match: Field[] = [
+  { key: "from", label: "From zone", type: "many", options: zones, any: true },
+  { key: "to", label: "To zone", type: "many", options: zones, any: true },
+  { key: "source", label: "Source", type: "many", options: addresses, any: true },
+  { key: "destination", label: "Destination", type: "many", options: addresses, any: true },
+  { key: "services", label: "Service", type: "many", options: services, any: true },
+];
+const matchAll = { from: ["any"], to: ["any"], source: ["any"], destination: ["any"], services: ["any"] };
+
+export const sections: Record<string, Section> = {
+  policy: {
+    tab: "Policies",
+    title: "Security",
+    area: "policy",
+    id: true,
+    ordered: true,
+    fresh: { ...matchAll, action: "allow", log: true },
+    fields: [
+      name,
+      ...match,
+      { key: "action", label: "Action", type: "pick", options: same("allow", "deny", "reject") },
+      { key: "log", label: "Log", type: "flag" },
+      disabled,
+      comment,
+    ],
+  },
+  nat: {
+    tab: "Policies",
+    title: "NAT",
+    area: "nat",
+    id: true,
+    ordered: true,
+    fresh: matchAll,
+    fields: [
+      name,
+      ...match,
+      { key: "snat", label: "New source", type: "text", hint: "“interface” or an address. Empty: unchanged." },
+      { key: "dnat", label: "New destination", type: "text", hint: "An address. Empty: unchanged." },
+      { key: "dnat_port", label: "New port", type: "number", hint: "Needs exactly one TCP or UDP service." },
+      disabled,
+    ],
+  },
+  addresses: {
+    tab: "Objects",
+    title: "Addresses",
+    area: "objects",
+    id: true,
+    fresh: { type: "network" },
+    fields: [
+      name,
+      { key: "type", label: "Type", type: "pick", options: () => [["network", "Host or network"], ["range", "Range"], ["mac", "DHCP client (MAC)"]] },
+      { key: "value", label: "Value", type: "text", required: true, hint: "10.0.0.5, 10.0.0.0/24, 10.0.0.5-10.0.0.9 or 00:50:56:01:02:03" },
+      { key: "tags", label: "Tags", type: "lines", hint: "One per line." },
+    ],
+  },
+  address_groups: { tab: "Objects", title: "Address groups", area: "objects", id: true, fresh: { members: [] }, fields: [name, { key: "members", label: "Members", type: "many", options: addresses }] },
+  services: {
+    tab: "Objects",
+    title: "Services",
+    area: "objects",
+    id: true,
+    fresh: { protocol: "tcp" },
+    fields: [name, { key: "protocol", label: "Protocol", type: "pick", options: same("tcp", "udp", "icmp") }, { key: "ports", label: "Ports", type: "text", hint: "80,443,8000-8080. Empty: all." }],
+  },
+  service_groups: { tab: "Objects", title: "Service groups", area: "objects", id: true, fresh: { members: [] }, fields: [name, { key: "members", label: "Members", type: "many", options: services }] },
+  interfaces: {
+    tab: "Network",
+    title: "Interfaces",
+    area: "network",
+    fresh: { mode: "static", allow: ["ping"] },
+    fields: [
+      { key: "name", label: "Adapter", type: "pick", options: () => session.adapters.map((a) => [a.name, `${a.name} (${a.mac})`]) },
+      { key: "zone", label: "Zone", type: "pick", options: () => [["", "None (management)"], ...zones()] },
+      { key: "mode", label: "Address from", type: "pick", options: () => [["static", "Fixed"], ["dhcp", "DHCP"]] },
+      { key: "address", label: "Address", type: "text", hint: "10.0.0.1/24. Only when fixed." },
+      { key: "mtu", label: "MTU", type: "number", detail: true },
+      { key: "allow", label: "Reachable here", type: "many", options: same("ping", "https", "ssh", "dns", "dhcp"), hint: "Services of the firewall itself." },
+      comment,
+    ],
+  },
+  zones: { tab: "Network", title: "Zones", area: "network", id: true, fresh: {}, fields: [name] },
+  routes: {
+    tab: "Network",
+    title: "Static routes",
+    area: "network",
+    fresh: {},
+    fields: [
+      { key: "destination", label: "Destination", type: "text", required: true, hint: "0.0.0.0/0 is the default route." },
+      { key: "gateway", label: "Gateway", type: "text", required: true },
+      { key: "metric", label: "Metric", type: "number" },
+    ],
+  },
+  dhcp: {
+    tab: "Network",
+    title: "DHCP",
+    area: "network",
+    fresh: { lease_seconds: 3600 },
+    fields: [
+      { key: "interface", label: "Interface", type: "pick", options: () => items("interfaces").filter((i) => i.address).map((i) => [i.name, i.name]) },
+      { key: "ranges", label: "Ranges", type: "lines", hint: "One per line: 10.0.0.100-10.0.0.200" },
+      { key: "gateway", label: "Gateway", type: "text", hint: "Empty: this firewall.", detail: true },
+      { key: "dns", label: "DNS servers", type: "lines", hint: "One per line. Empty: this firewall.", detail: true },
+      { key: "domain", label: "Domain", type: "text" },
+      { key: "lease_seconds", label: "Lease (seconds)", type: "number" },
+      { key: "reservations", label: "Reservations", type: "rows", columns: ["mac", "ip", "hostname"], hint: "One per line: MAC address hostname" },
+    ],
+  },
+  dns: {
+    tab: "Network",
+    title: "DNS",
+    area: "network",
+    fields: [
+      { key: "forwarders", label: "Forwarders", type: "lines", hint: "One per line. Empty: ask the root servers directly." },
+      { key: "zones", label: "Domain forwarding", type: "rows", columns: ["domain", "servers"], list: "servers", hint: "One per line: domain server,server" },
+      { key: "records", label: "Local records", type: "rows", columns: ["name", "ip"], hint: "One per line: name address" },
+    ],
+  },
+  device: {
+    tab: "Device",
+    title: "General",
+    area: "device",
+    fields: [
+      { key: "hostname", label: "Host name", type: "text", required: true },
+      { key: "ntp", label: "Time servers", type: "lines", hint: "One per line." },
+    ],
+  },
+  roles: {
+    tab: "Device",
+    title: "Roles",
+    area: "device",
+    id: true,
+    fresh: { edit: [] },
+    fields: [name, { key: "edit", label: "May edit", type: "many", options: same("policy", "nat", "objects", "network", "device"), hint: "“device” includes these roles. Everyone can read everything." }],
+  },
+};
+
+export const tabs = ["Policies", "Objects", "Network", "Device"];
+/** Pages that are not part of the candidate. */
+export const otherPages: Record<string, { tab: string; title: string; superuser?: boolean }> = {
+  versions: { tab: "Device", title: "Versions" },
+  admins: { tab: "Device", title: "Administrators", superuser: true },
+  audit: { tab: "Device", title: "Audit log", superuser: true },
+};
+
+export const itemName = (x: Item): string => x.name ?? x.interface ?? x.destination ?? "";
+export const newId = () => "o" + Array.from(crypto.getRandomValues(new Uint8Array(6)), (b) => b.toString(16).padStart(2, "0")).join("");
+
+/** Text of one table cell. */
+export function cell(f: Field, x: Item): string {
+  const v = x[f.key];
+  if (v === undefined || v === null) return "";
+  switch (f.type) {
+    case "flag":
+      return v ? "yes" : "";
+    case "rows":
+      return v.length ? String(v.length) : "";
+    case "many": {
+      const names = new Map(f.options());
+      return v.map((id: string) => names.get(id) ?? id).join(", ");
+    }
+    case "pick":
+      return f.key === "name" ? v : (new Map(f.options()).get(v) ?? v);
+    default:
+      return Array.isArray(v) ? v.join(", ") : String(v);
+  }
+}
+
+/** Form values are text where the input is text. */
+export function toForm(fields: Field[], x: Item): Item {
+  const out: Item = {};
+  for (const f of fields) {
+    const v = x[f.key];
+    if (f.type === "flag") out[f.key] = !!v;
+    else if (f.type === "many") out[f.key] = [...(v ?? [])];
+    else if (f.type === "lines") out[f.key] = (v ?? []).join("\n");
+    else if (f.type === "rows") out[f.key] = (v ?? []).map((r: Item) => f.columns.map((c) => (c === f.list ? r[c].join(",") : (r[c] ?? ""))).join(" ").trim()).join("\n");
+    else if (f.type === "pick") out[f.key] = v ?? f.options()[0]?.[0] ?? "";
+    else out[f.key] = v ?? "";
+  }
+  return out;
+}
+
+/** Reads the form back. Empty values are left out, as the API expects. */
+export function fromForm(fields: Field[], form: Item): Item {
+  const out: Item = {};
+  const lines = (s: string) => s.split("\n").map((l) => l.trim()).filter(Boolean);
+  for (const f of fields) {
+    const v = form[f.key];
+    if (f.type === "flag" || f.type === "many") out[f.key] = v;
+    else if (f.type === "lines") out[f.key] = lines(v);
+    else if (f.type === "rows")
+      out[f.key] = lines(v).map((l) => {
+        const parts = l.split(/\s+/);
+        if (parts.length > f.columns.length) throw new Error(`${f.label}: too many columns in “${l}”`);
+        return Object.fromEntries(f.columns.slice(0, parts.length).map((c, i) => [c, c === f.list ? parts[i]!.split(",").filter(Boolean) : parts[i]]));
+      });
+    else if (f.type === "number") out[f.key] = v === "" || v === null ? undefined : Number(v);
+    else out[f.key] = v.trim() || undefined;
+  }
+  return out;
+}

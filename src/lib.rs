@@ -9,3 +9,4 @@ pub mod model;
 pub mod nft;
 pub mod store;
 pub mod system;
+pub mod web;

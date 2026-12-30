@@ -1,0 +1,21 @@
+export class ApiError extends Error {
+  constructor(
+    readonly status: number,
+    body: { error?: string; details?: string[] },
+  ) {
+    super([body.error ?? `Request failed (${status})`, ...(body.details ?? [])].join("\n"));
+  }
+}
+
+export async function call<T = unknown>(method: string, path: string, body?: unknown, tag?: string): Promise<{ data: T; etag: string }> {
+  const headers: Record<string, string> = {};
+  if (body !== undefined) headers["Content-Type"] = "application/json";
+  if (tag) headers["If-Match"] = tag;
+  const r = await fetch("/api/v1/" + path, { method, headers, body: body === undefined ? null : JSON.stringify(body) });
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new ApiError(r.status, data);
+  return { data, etag: r.headers.get("ETag") ?? "" };
+}
+
+export const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
+export const when = (seconds: number) => new Date(seconds * 1000).toLocaleString();

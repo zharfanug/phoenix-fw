@@ -1,0 +1,88 @@
+<script lang="ts">
+  import { call, errorText } from "./lib/api";
+  import { otherPages, sections, tabs } from "./lib/sections";
+  import { session } from "./lib/state.svelte";
+  import Admins from "./pages/Admins.svelte";
+  import Audit from "./pages/Audit.svelte";
+  import Commit from "./pages/Commit.svelte";
+  import Form from "./pages/Form.svelte";
+  import List from "./pages/List.svelte";
+  import Login from "./pages/Login.svelte";
+  import Versions from "./pages/Versions.svelte";
+
+  const all = { ...sections, ...otherPages };
+  const fromUrl = () => (location.hash.slice(1) in all ? location.hash.slice(1) : "policy");
+  let page = $state(fromUrl());
+  let committing = $state(false);
+  let error = $state("");
+  let left = $state(0);
+
+  const tab = $derived(all[page]!.tab);
+  const pagesOf = (t: string) => Object.entries(all).filter(([k, p]) => p.tab === t && (!otherPages[k]?.superuser || session.me?.rights.superuser));
+
+  const ready = session.start().catch(() => (session.me = null));
+
+  $effect(() => {
+    const until = session.status.undo_at;
+    if (!session.me || until === null) return;
+    const tick = () => {
+      left = Math.ceil(until - Date.now() / 1000 - session.skew);
+      if (left < -1) session.reload().catch((e) => (error = errorText(e)));
+    };
+    tick();
+    const timer = setInterval(tick, 1000);
+    return () => clearInterval(timer);
+  });
+
+  async function attempt(f: () => Promise<unknown>) {
+    error = "";
+    try {
+      await f();
+    } catch (e) {
+      error = errorText(e);
+    }
+  }
+  const keep = () => attempt(() => call("POST", "commit/confirm", {}).then(() => session.reload()));
+</script>
+
+<svelte:window onhashchange={() => (page = fromUrl())} />
+
+{#await ready then}
+  {#if !session.me}
+    <Login />
+  {:else}
+    {#if session.status.undo_at !== null}
+      <div class="banner" role="status">
+        {left > 0 ? `Version ${session.status.running} will be undone in ${left} s.` : "Returning to the previous version…"}
+        {#if left > 0 && session.me.rights.edit.length}<button onclick={keep}>Keep it</button>{/if}
+      </div>
+    {/if}
+    <header>
+      <strong>Phoenix FW</strong>
+      <span class="dim">{session.config.hostname}</span>
+      <nav aria-label="Main">
+        {#each tabs as t (t)}<a href="#{pagesOf(t)[0]![0]}" aria-current={t === tab}>{t}</a>{/each}
+      </nav>
+      <span class="space"></span>
+      {#if session.me.rights.edit.length}
+        <button class="primary" disabled={session.status.undo_at !== null} onclick={() => (committing = true)}>Commit</button>
+      {/if}
+      <span class="dim">{session.me.name}</span>
+      <button onclick={() => attempt(() => session.logout())}>Log out</button>
+    </header>
+    <nav class="sub" aria-label={tab}>
+      {#each pagesOf(tab) as [key, p] (key)}<a href="#{key}" aria-current={key === page}>{p.title}</a>{/each}
+    </nav>
+    <main>
+      {#if error}<p class="error" role="alert">{error}</p>{/if}
+      {#key page}
+        {#if page === "versions"}<Versions />
+        {:else if page === "admins"}<Admins />
+        {:else if page === "audit"}<Audit />
+        {:else if page === "dns" || page === "device"}<Form {page} />
+        {:else}<List {page} />{/if}
+      {/key}
+    </main>
+    {#if committing}<Commit onclose={() => (committing = false)} />{/if}
+  {/if}
+{/await}

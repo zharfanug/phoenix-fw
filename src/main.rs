@@ -11,13 +11,14 @@ use phoenixd::{
     nft::{self, Live},
     store::{Store, now},
     system::{self, System},
+    web,
 };
 use std::{
     error::Error,
     fs,
     io::Write,
     net::SocketAddr,
-    os::unix::fs::OpenOptionsExt,
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::Path,
     process::{Command, Stdio},
     sync::Arc,
@@ -30,6 +31,9 @@ const DATA: &str = "/var/lib/phoenix";
 const LISTEN: ([u8; 4], u16) = ([0, 0, 0, 0], 443);
 /// Account for both the web interface and the console.
 const ADMIN: &str = "admin";
+const SSH_KEYS: &str = "/var/lib/phoenix-ssh/admin";
+/// Text above the console login, read by agetty.
+const ISSUE: &str = "/run/issue.d/phoenix.issue";
 
 fn main() -> Res {
     match std::env::args().nth(1).as_deref() {
@@ -55,6 +59,8 @@ async fn serve() -> Res {
         eprintln!("the saved configuration could not be applied: {e}");
     }
 
+    show_issue(data);
+
     let app = Arc::new(App { store: store.into(), accounts: accounts.into() });
     let timer = app.clone();
     std::thread::spawn(move || {
@@ -70,9 +76,19 @@ async fn serve() -> Res {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let tls = tls(&data.join("tls-cert.pem"), &data.join("tls-key.pem")).await?;
     println!("listening on port {}", LISTEN.1);
-    let service = api::router(app).into_make_service_with_connect_info::<SocketAddr>();
+    let web = std::env::var("PHOENIX_WEB").map_err(|_| "PHOENIX_WEB must name the directory of the web interface")?;
+    let router = api::router(app).merge(web::router(Path::new(&web))?);
+    let service = router.into_make_service_with_connect_info::<SocketAddr>();
     axum_server::bind_rustls(LISTEN.into(), tls).serve(service).await?;
     Ok(())
+}
+
+/// Shows the management address on the console. Failing is harmless.
+fn show_issue(data: &Path) {
+    if let Ok(text) = fs::read_to_string(data.join("issue")) {
+        let _ = fs::create_dir_all("/run/issue.d").and_then(|()| fs::write(ISSUE, text));
+        let _ = Command::new("agetty").arg("--reload").status();
+    }
 }
 
 /// Loads the management certificate, or creates a self-signed one.
@@ -136,8 +152,9 @@ fn console_account(password: &str, ssh_key: Option<&str>) -> Res {
         return Err("chpasswd failed".into());
     }
     if let Some(k) = ssh_key {
-        // Read by sshd as root, see AuthorizedKeysFile in the system module.
-        private_file(&Path::new(DATA).join("ssh-keys"), &format!("{k}\n"))?;
+        // sshd reads this as the user who logs in, so it cannot be private.
+        fs::write(SSH_KEYS, format!("{k}\n"))?;
+        fs::set_permissions(SSH_KEYS, fs::Permissions::from_mode(0o644))?;
     }
     Ok(())
 }
