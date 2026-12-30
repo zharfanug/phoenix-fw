@@ -34,6 +34,21 @@ let
       RestartSec = 2;
     };
   };
+  # They start as root and then become the user frr.
+  routing = name: description: args: {
+    inherit description;
+    after = [ "network.target" ];
+    unitConfig.StartLimitIntervalSec = 0;
+    serviceConfig = hardening // {
+      ExecStart = "${pkgs.frr}/libexec/frr/${name} --vty_socket /run/phoenix-frr -z /run/phoenix-frr/zserv.api -i /run/phoenix-frr/${name}.pid -A 127.0.0.1 -P 0 ${args}";
+      CapabilityBoundingSet = [ "CAP_NET_ADMIN" "CAP_NET_RAW" "CAP_NET_BIND_SERVICE" "CAP_SETUID" "CAP_SETGID" "CAP_SYS_ADMIN" "CAP_CHOWN" "CAP_DAC_OVERRIDE" "CAP_FOWNER" ];
+      ReadWritePaths = [ "/run/phoenix-frr" "/var/lib/frr" "/var/tmp" ];
+      # Compiled patterns of its libraries.
+      MemoryDenyWriteExecute = false;
+      Restart = "always";
+      RestartSec = 2;
+    };
+  };
   conntrackd = "${pkgs.conntrack-tools}/bin/conntrackd -C /run/phoenix/conntrackd.conf";
   # Missing before the first commit with this release.
   tunnels = "${pkgs.iproute2}/bin/ip -force -batch";
@@ -110,11 +125,12 @@ in
       "net.netfilter.nf_conntrack_tcp_loose" = false;
     };
 
-    users.groups = { kea = { }; unbound = { }; chrony = { }; };
+    users.groups = { kea = { }; unbound = { }; chrony = { }; frr = { }; frrvty = { }; };
     users.users = {
       kea = { isSystemUser = true; group = "kea"; };
       unbound = { isSystemUser = true; group = "unbound"; };
       chrony = { isSystemUser = true; group = "chrony"; };
+      frr = { isSystemUser = true; group = "frr"; extraGroups = [ "frrvty" ]; };
       # phoenixd sets the password at first boot.
       admin = { isNormalUser = true; extraGroups = [ "wheel" ]; };
       root.hashedPassword = lib.mkDefault "!";
@@ -134,6 +150,8 @@ in
     systemd.tmpfiles.rules = [
       "d /var/lib/phoenix-ssh 0755 root root -"
       "d /run/systemd/network 0755 root root -"
+      "d /run/phoenix-frr 0750 frr frrvty -"
+      "d /var/lib/frr 0750 frr frr -"
       "d /var/lib/kea 0750 kea kea -"
       "d /run/phoenix-kea 0750 kea kea -"
       "d /var/lib/chrony 0750 chrony chrony -"
@@ -165,7 +183,7 @@ in
         wantedBy = [ "multi-user.target" ];
         requires = [ "phoenix-closed.service" ];
         after = [ "phoenix-closed.service" "systemd-networkd.service" "systemd-tmpfiles-setup.service" "vmware.service" ];
-        path = with pkgs; [ conntrack-tools iproute2 kea keepalived nettools nftables nix open-vm-tools-headless shadow systemd tcpdump unbound util-linux wireguard-tools zstd ];
+        path = with pkgs; [ conntrack-tools frr iproute2 kea keepalived nettools nftables nix open-vm-tools-headless shadow systemd tcpdump unbound util-linux wireguard-tools zstd ];
         environment = {
           PHOENIX_ROLE = "${role}";
           PHOENIX_WEB = "${cfg.web}";
@@ -246,6 +264,12 @@ in
           Restart = "always";
           RestartSec = 2;
         };
+      };
+
+      phoenix-zebra = routing "zebra" "Puts routes from neighbours into the kernel" "";
+      phoenix-ospfd = lib.recursiveUpdate (routing "ospfd" "OSPF" "-f /run/phoenix/ospfd.conf") {
+        after = [ "network.target" "phoenix-zebra.service" ];
+        bindsTo = [ "phoenix-zebra.service" ];
       };
 
       phoenix-chrony = service {

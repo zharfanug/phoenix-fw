@@ -14,9 +14,11 @@
   import List from "./pages/List.svelte";
   import Login from "./pages/Login.svelte";
   import Pair from "./pages/Pair.svelte";
+  import OspfPassword from "./pages/OspfPassword.svelte";
   import Password from "./pages/Password.svelte";
   import PolicyTest from "./pages/PolicyTest.svelte";
   import Releases from "./pages/Releases.svelte";
+  import Routing from "./pages/Routing.svelte";
   import Traffic from "./pages/Traffic.svelte";
   import Vpn from "./pages/Vpn.svelte";
   import Versions from "./pages/Versions.svelte";
@@ -101,6 +103,7 @@
         {#if page === "traffic"}<Traffic />
         {:else if page === "leases"}<Leases />
         {:else if page === "vpn"}<Vpn />
+        {:else if page === "routing"}<Routing />
         {:else if page === "health"}<Health />
         {:else if page === "capture"}<Capture />
         {:else if page === "test"}<PolicyTest />
@@ -110,6 +113,7 @@
         {:else if page === "audit"}<Audit />
         {:else if page === "dns" || page === "device" || page === "syslog"}<Form {page} />
         {:else if page === "ha"}<Form {page} /><Pair />
+        {:else if page === "ospf"}<Form {page} />{#if session.me.rights.superuser}<OspfPassword />{/if}
         {:else if page === "ldap"}<Form {page} />{#if session.me.rights.superuser}<Directory />{/if}
         {:else}<List {page} />{/if}
       {/key}

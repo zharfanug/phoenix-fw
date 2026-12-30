@@ -2,7 +2,7 @@
 
 use crate::{
     access::{self, Rights},
-    accounts::{self, Account, Accounts, User},
+    accounts::{self, Account, Accounts, Service, User},
     capture,
     diff::diff,
     directory, ha,
@@ -259,6 +259,8 @@ pub fn router<A: Apply + Send + 'static>(app: Arc<App<A>>) -> Router {
         .route("/capture", get(packet_capture::<A>))
         .route("/leases", get(dhcp_leases::<A>))
         .route("/vpn", get(vpn::<A>))
+        .route("/ospf", get(ospf::<A>))
+        .route("/ospf/password", put(set_ospf_password::<A>))
         .route("/hits", get(hits::<A>))
         .route("/admins", get(admins::<A>))
         .route("/admins/{name}", delete(delete_admin::<A>).put(set_admin::<A>))
@@ -428,7 +430,7 @@ async fn check_login<A: Apply + Send + 'static>(app: &Arc<App<A>>, l: &Login, so
             a.check_password(&user, &password)?;
             return Ok(None);
         }
-        Ok(Some((config, a.bind_password()?)))
+        Ok(Some((config, a.password_of(Service::Ldap)?)))
     });
     let Some((config, secret)) = ask.await? else { return Ok(User::Local(l.user.clone())) };
     // Directories ignore case, and codes are stored by name.
@@ -561,7 +563,7 @@ async fn delete_mfa<A: Apply + Send + 'static>(State(app): Ctx<A>, admin: Admin,
 
 async fn has_bind_password<A: Apply + Send + 'static>(State(app): Ctx<A>, admin: Admin) -> Reply {
     admin.superuser()?;
-    blocking(&app, |app| ok(json!({"set": !lock(&app.accounts).bind_password()?.is_empty()}))).await
+    blocking(&app, |app| ok(json!({"set": !lock(&app.accounts).password_of(Service::Ldap)?.is_empty()}))).await
 }
 
 #[derive(Deserialize)]
@@ -570,14 +572,33 @@ struct BindPassword {
     password: String,
 }
 
-async fn set_bind_password<A: Apply + Send + 'static>(State(app): Ctx<A>, admin: Admin, body: Body<BindPassword>) -> Reply {
+async fn set_password_of<A: Apply + Send + 'static>(
+    app: Arc<App<A>>,
+    admin: Admin,
+    body: Body<BindPassword>,
+    s: Service,
+    action: &'static str,
+) -> Reply {
     admin.superuser()?;
     let Json(p) = body?;
     blocking(&app, move |app| {
-        admin.audit(app, "set LDAP password", "")?;
-        ok(lock(&app.accounts).set_bind_password(&p.password)?)
+        admin.audit(app, action, "")?;
+        // A commit right after this must know it.
+        let mut store = lock(&app.store);
+        let mut accounts = lock(&app.accounts);
+        accounts.set_password_of(s, &p.password)?;
+        store.system().set_secrets(accounts.secrets()?);
+        ok(())
     })
     .await
+}
+
+async fn set_bind_password<A: Apply + Send + 'static>(State(app): Ctx<A>, admin: Admin, body: Body<BindPassword>) -> Reply {
+    set_password_of(app, admin, body, Service::Ldap, "set LDAP password").await
+}
+
+async fn set_ospf_password<A: Apply + Send + 'static>(State(app): Ctx<A>, admin: Admin, body: Body<BindPassword>) -> Reply {
+    set_password_of(app, admin, body, Service::Ospf, "set OSPF password").await
 }
 
 #[derive(Deserialize)]
@@ -593,7 +614,7 @@ async fn test_ldap<A: Apply + Send + 'static>(State(app): Ctx<A>, admin: Admin, 
     let user = t.user.clone();
     let (config, secret) = blocking(&app, move |app| {
         admin.audit(app, "test LDAP", &user)?;
-        Ok((lock(&app.store).candidate()?, lock(&app.accounts).bind_password()?))
+        Ok((lock(&app.store).candidate()?, lock(&app.accounts).password_of(Service::Ldap)?))
     })
     .await?;
     if config.ldap.servers.is_empty() {
@@ -642,6 +663,21 @@ async fn metrics<A: Apply + Send + 'static>(State(app): Ctx<A>, _: Admin) -> Rep
 
 async fn interfaces<A: Apply + Send + 'static>(State(app): Ctx<A>, _: Admin) -> Reply {
     blocking(&app, |_| ok(system::adapters().map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?)).await
+}
+
+async fn ospf<A: Apply + Send + 'static>(State(app): Ctx<A>, _: Admin) -> Reply {
+    blocking(&app, |app| {
+        let (c, active) = {
+            let mut store = lock(&app.store);
+            (store.running()?, store.system().active())
+        };
+        let set = !lock(&app.accounts).password_of(Service::Ospf)?.is_empty();
+        let on = active && !c.ospf_interfaces.is_empty();
+        let failed = |e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e);
+        let (neighbours, routes) = if on { system::ospf_state().map_err(failed)? } else { Default::default() };
+        ok(json!({"running": on, "password_set": set, "neighbours": neighbours, "routes": routes}))
+    })
+    .await
 }
 
 async fn vpn<A: Apply + Send + 'static>(State(app): Ctx<A>, _: Admin) -> Reply {
@@ -1227,6 +1263,7 @@ mod tests {
             "audit",
             "interfaces",
             "vpn",
+            "ospf",
             "traffic",
             "hits",
             "health",

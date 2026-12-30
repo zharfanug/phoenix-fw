@@ -166,6 +166,30 @@ export const sections: Record<string, Section> = {
       { key: "metric", label: "Metric", type: "number" },
     ],
   },
+  ospf: {
+    tab: "Network",
+    title: "OSPF",
+    area: "network",
+    fields: [
+      { key: "router_id", label: "Router ID", type: "text", hint: "Written like an address, different on every router. Empty: the address of the first OSPF interface." },
+      { key: "authenticate", label: "Password", type: "flag", hint: "Neighbours need the same password (MD5). Set it below." },
+      { key: "announce_static", label: "Announce static routes", type: "flag", hint: "Also the networks of VPN peers. Never those of management interfaces." },
+      { key: "announce_default", label: "Announce the default route", type: "flag", hint: "Others send internet traffic here, while there is a default route." },
+    ],
+  },
+  ospf_interfaces: {
+    tab: "Network",
+    title: "OSPF interfaces",
+    area: "network",
+    fresh: { area: "0.0.0.0" },
+    fields: [
+      { key: "interface", label: "Interface", type: "pick", options: () => [...items("interfaces").filter((i) => i.zone), ...items("tunnels")].map((i): Option => [i.name, i.name]) },
+      { key: "area", label: "Area", type: "text", required: true, hint: "0.0.0.0 is the backbone." },
+      { key: "cost", label: "Cost", type: "number", hint: "Lower is better. Empty: by speed." },
+      { key: "passive", label: "Passive", type: "flag", hint: "Announce this network, but accept no neighbours. For networks with users." },
+      { key: "dead_seconds", label: "Neighbour is gone after (seconds)", type: "number", detail: true, hint: "Empty: 40. A multiple of 4, the same for all routers on this network." },
+    ],
+  },
   dhcp: {
     tab: "Network",
     title: "DHCP",
@@ -271,6 +295,7 @@ export const otherPages: Record<string, { tab: string; title: string; superuser?
   traffic: { tab: "Monitor", title: "Traffic" },
   leases: { tab: "Monitor", title: "DHCP leases" },
   vpn: { tab: "Monitor", title: "VPN" },
+  routing: { tab: "Monitor", title: "OSPF" },
   health: { tab: "Monitor", title: "System" },
   capture: { tab: "Monitor", title: "Packet capture", superuser: true },
   test: { tab: "Policies", title: "Policy test" },

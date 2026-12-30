@@ -14,6 +14,7 @@ pub mod logs;
 pub mod lookup;
 pub mod model;
 pub mod nft;
+pub mod ospf;
 pub mod pair;
 pub mod release;
 pub mod store;

@@ -50,6 +50,16 @@ in
       };
       networking.firewall.enable = false;
       environment.systemPackages = [ pkgs.wireguard-tools ];
+      services.frr.ospfd.enable = true;
+      services.frr.config = ''
+        interface eth1
+         ip ospf area 0
+         ip ospf dead-interval 4
+         ip ospf hello-interval 1
+        router ospf
+         ospf router-id 198.51.100.2
+         redistribute kernel
+      '';
       systemd.services.echo = {
         wantedBy = [ "multi-user.target" ];
         serviceConfig.ExecStart = "${pkgs.socat}/bin/socat TCP-LISTEN:7,fork,reuseaddr EXEC:cat";
@@ -108,6 +118,8 @@ in
         client.succeed("systemctl is-active talk")
         # The peer finds whichever is active, with the same key.
         client.wait_until_succeeds("ping -c1 -W1 10.8.0.2", timeout=30)
+        # So does the router next to it, whose networks the active one learns.
+        client.wait_until_succeeds("ping -c1 -W1 10.60.0.1", timeout=40)
         for m in [fw1, fw2]:
             if m.booted:
                 # Up on the active one, and only there.
@@ -133,6 +145,7 @@ in
 
     start_all()
     server.wait_for_unit("echo.service")
+    server.succeed("ip addr add 10.60.0.1/32 dev lo; ip route add blackhole 10.60.0.0/24")
     server.succeed("umask 077; wg genkey > /tmp/key; wg pubkey < /tmp/key > /tmp/pub")
     server_key = server.succeed("cat /tmp/pub").strip()
     password = first_login(fw1)
@@ -150,6 +163,7 @@ in
         ]
         c["zones"].append({"id": "vpn", "name": "VPN"})
         c["tunnels"] = [{"name": "wg0", "zone": "vpn", "address": "10.8.0.1/24", "port": 51820}]
+        c["ospf_interfaces"] = [{"interface": "eth2", "area": "0.0.0.0", "dead_seconds": 4}]
         c["peers"] = [{"id": "server", "name": "Server", "tunnel": "wg0", "public_key": server_key, "networks": ["10.8.0.2/32"]}]
         c["routes"] = [{"destination": "203.0.113.0/24", "gateway": "198.51.100.254"}]
         c["dhcp"] = [{"interface": "eth1", "ranges": ["10.1.0.100-10.1.0.150"], "domain": "lan.example.com", "register_names": True}]

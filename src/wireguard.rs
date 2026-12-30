@@ -46,7 +46,9 @@ fn port(e: &HostPort) -> u16 {
 pub fn settings(c: &Config, t: &Tunnel, private: &str) -> String {
     let mut o = format!("[Interface]\nPrivateKey = {private}\nListenPort = {}\n", t.port);
     for p in peers(c, t) {
-        let networks: Vec<_> = p.networks.iter().map(Cidr::to_string).collect();
+        // OSPF finds out what is behind the only peer.
+        let open = c.ospf_interfaces.iter().any(|i| i.interface == t.name.nic() && !i.passive);
+        let networks: Vec<_> = if open { vec!["0.0.0.0/0".into()] } else { p.networks.iter().map(Cidr::to_string).collect() };
         let _ = write!(o, "\n[Peer]\nPublicKey = {}\nAllowedIPs = {}\n", p.public_key, networks.join(", "));
         if let Some((e, ip)) = p.endpoint.as_ref().and_then(|e| Some((e, e.host.to_string().parse::<Ipv4Addr>().ok()?))) {
             let _ = writeln!(o, "Endpoint = {ip}:{}", port(e));

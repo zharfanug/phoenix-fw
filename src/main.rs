@@ -77,7 +77,7 @@ async fn serve() -> Res {
     let mut accounts = Accounts::open(&data.join("state.db"), syslog.clone())?;
     let mut store = Store::open(data, System::default(), Config::empty("phoenix".parse()?))?;
     store.system().set_node(accounts.node()?);
-    store.system().set_vpn_key(&accounts.vpn_key()?);
+    store.system().set_secrets(accounts.secrets()?);
     let before = store.state().running;
     let mut works = true;
     if before == 0 {
@@ -163,9 +163,9 @@ fn watch(app: &App<System>) {
         std::thread::sleep(Duration::from_secs(1));
         let mut store = lock(&app.store);
         // The other firewall of a pair may have sent its key.
-        match lock(&app.accounts).vpn_key() {
-            Ok(key) => store.system().set_vpn_key(&key),
-            Err(e) => eprintln!("the WireGuard key cannot be read: {e}"),
+        match lock(&app.accounts).secrets() {
+            Ok(s) => store.system().set_secrets(s),
+            Err(e) => eprintln!("the secrets of services cannot be read: {e}"),
         }
         let before = store.state().running;
         let undo = store.tick(now()).err().map(|e| format!("undoing the unconfirmed commit failed: {e}"));

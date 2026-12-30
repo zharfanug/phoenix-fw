@@ -35,6 +35,7 @@ impl Config {
         self.check_ha(&mut p);
         self.check_tunnels(&zones, &mut p);
         self.check_routes(&mut p);
+        self.check_ospf(&mut p);
         self.check_objects(&mut p);
         check_groups(&self.address_groups, &addresses, &mut p);
         check_groups(&self.service_groups, &services, &mut p);
@@ -245,6 +246,34 @@ impl Config {
             } else if self.interface_for(r.gateway).is_none() && !any_dhcp {
                 p.push(format!("route {}: gateway {} is on no connected network", r.destination, r.gateway));
             }
+        }
+    }
+
+    fn check_ospf(&self, p: &mut Vec<String>) {
+        let mut seen = HashSet::new();
+        for i in &self.ospf_interfaces {
+            let w = format!("OSPF on {}", i.interface);
+            if !seen.insert(&i.interface) {
+                p.push(format!("{w}: listed twice"));
+            }
+            match self.ports().find(|x| x.name == i.interface) {
+                None => p.push(format!("{w}: there is no such interface")),
+                Some(x) if x.zone.is_none() => p.push(format!("{w}: the interface needs a zone")),
+                Some(_) => {}
+            }
+            if i.cost == Some(0) {
+                p.push(format!("{w}: the cost must be 1 or higher"));
+            }
+            if i.dead_seconds.is_some_and(|s| s < 4 || s % 4 != 0) {
+                p.push(format!("{w}: the time must be a multiple of 4 seconds"));
+            }
+            let peers = self.peers.iter().filter(|x| !x.disabled && x.tunnel.nic() == i.interface).count();
+            if self.tunnel(&i.interface).is_some() && !i.passive && peers > 1 {
+                p.push(format!("{w}: the tunnel may have only one peer, because any network can be behind it"));
+            }
+        }
+        if !self.ospf_interfaces.is_empty() && self.router_id().is_none() {
+            p.push("OSPF: the router ID is missing".into());
         }
     }
 

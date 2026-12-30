@@ -43,6 +43,11 @@ pub struct Config {
     #[serde(default)]
     pub routes: Vec<Route>,
     #[serde(default)]
+    pub ospf: Ospf,
+    /// OSPF is off without any.
+    #[serde(default)]
+    pub ospf_interfaces: Vec<OspfInterface>,
+    #[serde(default)]
     pub addresses: Vec<Address>,
     #[serde(default)]
     pub address_groups: Vec<Group>,
@@ -76,6 +81,8 @@ impl Config {
             tunnels: vec![],
             peers: vec![],
             routes: vec![],
+            ospf: Ospf::default(),
+            ospf_interfaces: vec![],
             addresses: vec![],
             address_groups: vec![],
             services: vec![],
@@ -109,6 +116,10 @@ impl Config {
         let tunnels =
             self.tunnels.iter().map(|t| Port { name: t.name.nic(), zone: Some(&t.zone), address: Some(t.address), allow: &t.allow });
         nics.chain(tunnels)
+    }
+
+    pub fn tunnel(&self, name: &Nic) -> Option<&Tunnel> {
+        self.tunnels.iter().find(|t| t.name.nic() == *name)
     }
 
     /// With high availability, the link between the two firewalls.
@@ -315,6 +326,39 @@ pub struct Route {
     pub gateway: Ipv4Addr,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metric: Option<u32>,
+}
+
+/// Learns routes from neighbours, and tells them ours. The password is not
+/// part of the configuration.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Ospf {
+    /// Missing: the address of the first interface.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub router_id: Option<Ipv4Addr>,
+    /// Neighbours need the password.
+    pub authenticate: bool,
+    /// Tell others about static routes and the networks of VPN peers.
+    pub announce_static: bool,
+    /// Tell others that the internet is here, while there is a default route.
+    pub announce_default: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OspfInterface {
+    /// An interface or a tunnel.
+    pub interface: Nic,
+    pub area: Ipv4Addr,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost: Option<u16>,
+    /// Its network is announced, but there are no neighbours.
+    #[serde(default)]
+    pub passive: bool,
+    /// A silent neighbour is gone after this time. All on a network need the
+    /// same. Greetings are sent four times as often.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dead_seconds: Option<u16>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

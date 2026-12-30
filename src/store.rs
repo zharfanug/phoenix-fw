@@ -14,6 +14,15 @@ use std::{
 };
 
 /// Puts a configuration into effect.
+/// What services need and nobody may read in the configuration.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Secrets {
+    /// The private key of all WireGuard tunnels.
+    pub vpn_key: String,
+    /// Empty if not set.
+    pub ospf_password: String,
+}
+
 pub trait Apply {
     /// Tests a configuration without changing anything.
     fn check(&mut self, c: &Config) -> Result<(), String>;
@@ -33,9 +42,8 @@ pub trait Apply {
     fn set_node(&mut self, _node: u8) -> u8 {
         1
     }
-    /// The private key of all WireGuard tunnels. Takes effect at the next
-    /// refresh.
-    fn set_vpn_key(&mut self, _key: &str) {}
+    /// Secrets of services. New ones take effect at the next refresh.
+    fn set_secrets(&mut self, _s: Secrets) {}
     /// Takes the DHCP leases of the active firewall.
     fn import_leases(&mut self, _text: &str) -> Result<(), String> {
         Ok(())

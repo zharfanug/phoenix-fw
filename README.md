@@ -14,6 +14,7 @@ Status: early development, not ready for production.
 - Administrators from LDAP (FreeIPA, Active Directory) by group, login codes (TOTP)
 - Alerts, syslog forwarding (UDP, TCP, TLS), metrics for Prometheus
 - Two firewalls as a pair: when one fails, the other goes on with the same sessions
+- VPN between sites and for devices (WireGuard), OSPF, also through tunnels
 - Signed upgrades. A release that does not start is replaced by the old one
 - Web interface and REST API, administrators with roles, API tokens, audit log
 
@@ -59,6 +60,18 @@ so the policy decides what may pass.
 
 The private key stays on the firewall. It is in the backup of neither the
 configuration nor the versions, so a new firewall has a new key. A pair shares one.
+
+## OSPF
+Add interfaces and tunnels under Network > OSPF interfaces. They need a zone. Networks
+with users should be passive: announced, but without neighbours. What neighbours and
+routes there are is under Monitor > OSPF.
+
+- Set a password if anyone else can reach these networks. Whoever can speak OSPF there
+  can redirect traffic.
+- A tunnel with OSPF may have only one peer, and accepts any address from it. The
+  policy still decides what passes.
+- Changing these settings makes neighbours start over, which takes some seconds.
+- Of a pair, only the active firewall takes part.
 
 ## Two firewalls
 One is active, the other takes over within about 4 seconds, with the same addresses,

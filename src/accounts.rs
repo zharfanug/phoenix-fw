@@ -3,7 +3,7 @@
 use crate::{
     directory,
     model::Config,
-    store::now,
+    store::{Secrets, now},
     syslog::{Forwarder, Severity},
     totp, wireguard,
 };
@@ -73,6 +73,23 @@ pub struct AuditEntry {
     pub source: String,
     pub action: String,
     pub detail: String,
+}
+
+/// Whose password is kept here.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Service {
+    /// The account that searches the directory.
+    Ldap,
+    Ospf,
+}
+
+impl Service {
+    fn name(self) -> &'static str {
+        match self {
+            Service::Ldap => "ldap",
+            Service::Ospf => "ospf",
+        }
+    }
 }
 
 /// What the two firewalls of a pair share: everything but the audit log and
@@ -520,15 +537,23 @@ impl Accounts {
         if n == 0 { Err(Error::Refused("this account has no codes".into())) } else { self.changed() }
     }
 
-    /// Password of the account that searches the directory. Empty if not set.
-    pub fn bind_password(&self) -> Result<String> {
-        let q = self.db.query_row("SELECT value FROM secret WHERE name = 'ldap'", [], |r| r.get(0));
+    /// Empty if not set.
+    pub fn password_of(&self, s: Service) -> Result<String> {
+        let q = self.db.query_row("SELECT value FROM secret WHERE name = ?1", [s.name()], |r| r.get(0));
         Ok(q.optional()?.unwrap_or_default())
     }
 
-    pub fn set_bind_password(&mut self, password: &str) -> Result<()> {
-        self.db.execute("INSERT OR REPLACE INTO secret VALUES ('ldap', ?1)", [password])?;
+    pub fn set_password_of(&mut self, s: Service, password: &str) -> Result<()> {
+        // It goes into a file with one setting per line.
+        if s == Service::Ospf && !(password.len() <= 16 && password.chars().all(|c| c.is_ascii_graphic())) {
+            return Err(Error::Refused("the password may have 16 letters, digits and signs, without spaces".into()));
+        }
+        self.db.execute("INSERT OR REPLACE INTO secret VALUES (?1, ?2)", [s.name(), password])?;
         self.changed()
+    }
+
+    pub fn secrets(&mut self) -> Result<Secrets> {
+        Ok(Secrets { vpn_key: self.vpn_key()?, ospf_password: self.password_of(Service::Ospf)? })
     }
 
     /// The private key of all WireGuard tunnels, which a pair shares. The first
@@ -710,7 +735,8 @@ mod tests {
         let token = a.set_token("ci", "readonly").unwrap();
         a.set("eve", "readonly", Some(PW)).unwrap();
         a.delete("bob").unwrap();
-        a.set_bind_password("secret").unwrap();
+        a.set_password_of(Service::Ldap, "secret").unwrap();
+        assert!(a.set_password_of(Service::Ospf, "two words").is_err());
         assert_eq!(a.revision().unwrap().0, start + 4);
 
         b.set_node(2).unwrap();

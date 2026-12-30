@@ -101,6 +101,10 @@ impl Renderer<'_> {
         for t in &self.c.tunnels {
             rule(o, &format!("udp dport {} accept", t.port));
         }
+        for i in self.c.ospf_interfaces.iter().filter(|i| !i.passive) {
+            // OSPF. Its name depends on the system.
+            rule(o, &format!("iifname \"{}\" ip protocol 89 accept", i.interface));
+        }
         for i in self.c.ports() {
             for s in i.allow {
                 let m = match s {

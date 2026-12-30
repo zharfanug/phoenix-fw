@@ -8,7 +8,8 @@ use crate::{
     lookup::Hop,
     model::*,
     nft::{self, Live},
-    store::{Apply, now},
+    ospf,
+    store::{Apply, Secrets, now},
     wireguard,
 };
 use serde::Serialize;
@@ -39,9 +40,9 @@ pub struct System {
     active: bool,
     /// The configuration in effect, as this firewall sees it.
     current: Option<Config>,
-    /// Private key of the tunnels, and whether they do not have it yet.
-    vpn_key: String,
-    new_vpn_key: bool,
+    secrets: Secrets,
+    /// Services do not have them yet.
+    new_secrets: bool,
     /// What the rules and the resolver know of the leases.
     members: HashMap<Id, BTreeSet<Ipv4Addr>>,
     names: BTreeMap<String, Ipv4Addr>,
@@ -58,8 +59,8 @@ impl Default for System {
             node: 1,
             active: true,
             current: None,
-            vpn_key: String::new(),
-            new_vpn_key: false,
+            secrets: Secrets::default(),
+            new_secrets: false,
             members: HashMap::new(),
             names: BTreeMap::new(),
             repeat_at: 0,
@@ -133,6 +134,14 @@ pub fn vpn_peers() -> Result<HashMap<(String, String), wireguard::Seen>, String>
     run("wg", &["show", "all", "dump"]).map(|t| wireguard::read_dump(&t))
 }
 
+/// What OSPF knows: neighbours and the routes learned from them.
+pub fn ospf_state() -> Result<(Vec<ospf::Neighbour>, Vec<ospf::Learned>), String> {
+    let json = |t: String| if t.trim().is_empty() { Ok(Value::Null) } else { serde_json::from_str(&t).map_err(|e| format!("OSPF: {e}")) };
+    let seen = run("vtysh", &["--vty_socket", "/run/phoenix-frr", "-d", "ospfd", "-c", "show ip ospf neighbor json"])?;
+    let routes = run("ip", &["-j", "route", "show", "proto", "ospf"])?;
+    Ok((ospf::neighbours(&json(seen)?), ospf::routes(&json(routes)?)))
+}
+
 /// Finds peers again whose name has a new address.
 pub fn follow_vpn_names(c: &Config) -> Result<(), String> {
     if c.peers.iter().all(|p| p.endpoint.is_none()) {
@@ -156,16 +165,21 @@ const TUNNELS_DOWN: &str = "tunnels.down";
 const KEA: &str = "phoenix-kea";
 const CONNTRACKD: &str = "phoenix-conntrackd";
 const KEEPALIVED: &str = "phoenix-keepalived";
+const ZEBRA: &str = "phoenix-zebra";
+const OSPFD: &str = "phoenix-ospfd";
 
 /// Which services run besides ours, and whether this configuration needs them.
-fn services(c: &Config, active: bool) -> [(&'static str, bool); 5] {
+fn services(c: &Config, active: bool) -> [(&'static str, bool); 7] {
     let ha = c.ha.link.is_some();
+    let ospf = active && !c.ospf_interfaces.is_empty();
     [
         ("phoenix-unbound", true),
         ("phoenix-chrony", !c.ntp.is_empty()),
         (KEA, active && !c.dhcp.is_empty()),
         (CONNTRACKD, ha),
         (KEEPALIVED, ha),
+        (ZEBRA, ospf),
+        (OSPFD, ospf),
     ]
 }
 
@@ -224,18 +238,40 @@ impl System {
             let write = || {
                 let _ = fs::remove_file(&path);
                 let mut f = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path)?;
-                f.write_all(wireguard::settings(c, t, &self.vpn_key).as_bytes())
+                f.write_all(wireguard::settings(c, t, &self.secrets.vpn_key).as_bytes())
             };
             write().map_err(|e| format!("{}: {e}", path.display()))?;
             let result = run("wg", &["syncconf", &name, &path.to_string_lossy()]);
             let _ = fs::remove_file(&path);
             result?;
         }
-        self.new_vpn_key = false;
         for (name, text) in [(TUNNELS_UP, wireguard::up(c)), (TUNNELS_DOWN, wireguard::down(c))] {
             changed |= put(&self.run.join(name), &text).map_err(|e| format!("{name}: {e}"))?;
         }
         if changed { self.switch_tunnels(active) } else { Ok(()) }
+    }
+
+    /// Changes what OSPF says. Neighbours start over then.
+    fn set_ospf(&self, c: &Config, active: bool) -> Result<(), String> {
+        let Some(text) = ospf::settings(c, &self.secrets.ospf_password) else {
+            return run("systemctl", &["stop", OSPFD, ZEBRA]).map(drop);
+        };
+        let path = self.run.join("ospfd.conf");
+        let changed = !fs::read(&path).is_ok_and(|now| now == text.as_bytes());
+        if changed {
+            let write = || {
+                let _ = fs::remove_file(&path);
+                let mut f = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path)?;
+                f.write_all(text.as_bytes())
+            };
+            write().map_err(|e| format!("{}: {e}", path.display()))?;
+            run("chown", &["frr", &path.to_string_lossy()])?;
+        }
+        if !active {
+            return run("systemctl", &["stop", OSPFD, ZEBRA]).map(drop);
+        }
+        run("systemctl", &["start", ZEBRA])?;
+        run("systemctl", &[if changed { "restart" } else { "start" }, OSPFD]).map(drop)
     }
 
     fn switch_tunnels(&self, active: bool) -> Result<(), String> {
@@ -253,8 +289,9 @@ impl System {
         let Some(c) = &self.current else { return Ok(()) };
         let active = self.is_active(c);
         if active != self.active {
-            let kea = active && !c.dhcp.is_empty();
-            run("systemctl", &[if kea { "start" } else { "stop" }, KEA])?;
+            for (unit, wanted) in services(c, active).into_iter().filter(|(u, _)| [KEA, ZEBRA, OSPFD].contains(u)) {
+                run("systemctl", &[if wanted { "start" } else { "stop" }, unit])?;
+            }
             // phoenix-role did it as well, unless it was too early.
             self.switch_tunnels(active)?;
             self.active = active;
@@ -385,6 +422,9 @@ impl Apply for System {
             // keepalived tests whether they exist.
             ha::prepare(&self.ha())?;
         }
+        if c.ospf.authenticate && !c.ospf_interfaces.is_empty() && self.secrets.ospf_password.is_empty() {
+            return Err("OSPF: set the password first".into());
+        }
         let files = self.files(c, &Live::default());
         let mut errors = Vec::new();
         let tests = [
@@ -467,6 +507,8 @@ impl Apply for System {
             let wait: &[&str] = if unit == CONNTRACKD { &["--no-block"] } else { &[] };
             run("systemctl", &[wait, &[verb, unit]].concat())?;
         }
+        self.set_ospf(c, self.active)?;
+        self.new_secrets = false;
         self.current = Some(c.clone());
         self.repeat_at = 0;
         Ok(())
@@ -474,12 +516,13 @@ impl Apply for System {
 
     fn refresh(&mut self, now: u64) -> Result<(), String> {
         self.follow_role()?;
-        if self.new_vpn_key
+        if self.new_secrets
             && let Some(c) = self.current.take()
         {
-            let result = self.set_tunnels(&c, self.active);
+            let result = self.set_tunnels(&c, self.active).and_then(|()| self.set_ospf(&c, self.active));
             self.current = Some(c);
-            result.map_err(|e| format!("changing the WireGuard key failed: {e}"))?;
+            result.map_err(|e| format!("changing secrets of services failed: {e}"))?;
+            self.new_secrets = false;
         }
         self.follow_leases(now)
     }
@@ -492,10 +535,10 @@ impl Apply for System {
         std::mem::replace(&mut self.node, node)
     }
 
-    fn set_vpn_key(&mut self, key: &str) {
-        if key != self.vpn_key {
-            self.vpn_key = key.into();
-            self.new_vpn_key = true;
+    fn set_secrets(&mut self, s: Secrets) {
+        if s != self.secrets {
+            self.secrets = s;
+            self.new_secrets = true;
         }
     }
 
@@ -710,6 +753,8 @@ mod tests {
         let mut pair = serde_json::to_value(full()).unwrap();
         pair["interfaces"][0] = json!({"name": "tst0", "mode": "static", "address": "10.9.0.1/30", "second_address": "10.9.0.2/30"});
         pair["ha"] = json!({"link": "tst0", "second_hostname": "fw2"});
+        pair["tunnels"] = json!([{"name": "wg0", "zone": "lan", "address": "10.8.0.1/24", "port": 51820, "allow": ["ping"]}]);
+        pair["ospf_interfaces"] = json!([{"interface": "wg0", "area": "0.0.0.0"}]);
         let pair: Config = serde_json::from_value(pair).unwrap();
         assert_eq!(pair.problems(), Vec::<String>::new());
         for node in [1, 2] {
