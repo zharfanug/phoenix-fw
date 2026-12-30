@@ -24,9 +24,22 @@ pub trait Apply {
     fn refresh(&mut self, _now: u64) -> Result<(), String> {
         Ok(())
     }
+    /// Whether this firewall does the work, or waits for the other one of a
+    /// pair to fail.
+    fn active(&self) -> bool {
+        true
+    }
+    /// Makes this firewall 1 or 2 of a pair. Returns what it was.
+    fn set_node(&mut self, _node: u8) -> u8 {
+        1
+    }
+    /// Takes the DHCP leases of the active firewall.
+    fn import_leases(&mut self, _text: &str) -> Result<(), String> {
+        Ok(())
+    }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Meta {
     pub number: u32,
     /// Seconds since 1970.
@@ -35,7 +48,7 @@ pub struct Meta {
     pub comment: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Version {
     #[serde(flatten)]
     pub meta: Meta,
@@ -98,6 +111,8 @@ pub struct Store<A> {
     initial: Config,
     /// The version that should run, if this release cannot read it.
     unreadable: Option<u32>,
+    /// See [`Store::changes`].
+    changes: u64,
 }
 
 pub fn now() -> u64 {
@@ -109,7 +124,7 @@ impl<A: Apply> Store<A> {
         let dir = dir.into();
         fs::create_dir_all(dir.join("versions"))?;
         let state = read(&dir.join("state.json"))?.unwrap_or_default();
-        let mut s = Store { dir, system, state, initial, unreadable: None };
+        let mut s = Store { dir, system, state, initial, unreadable: None, changes: 1 };
         s.skip_unreadable()?;
         Ok(s)
     }
@@ -261,6 +276,72 @@ impl<A: Apply> Store<A> {
         Error::Apply(text)
     }
 
+    /// Differs whenever the running configuration may differ. The number of
+    /// the version does not: another firewall can have the same number.
+    pub fn changes(&self) -> u64 {
+        self.changes
+    }
+
+    pub fn system(&mut self) -> &mut A {
+        &mut self.system
+    }
+
+    /// The version to compare with the other firewall of a pair: number and
+    /// time. None while a commit may still be undone.
+    pub fn settled(&self) -> Result<Option<(u32, u64)>> {
+        match self.state {
+            State { pending: Some(_), .. } | State { running: 0, .. } => Ok(None),
+            s => Ok(read::<Meta>(&self.version_path(s.running))?.map(|m| (m.number, m.time))),
+        }
+    }
+
+    /// Runs a version of the other firewall under the same number. With `join`
+    /// this firewall becomes that one of a pair, and its own versions are put
+    /// aside. Returns whether edits were lost.
+    pub fn adopt(&mut self, v: &Version, join: Option<u8>) -> Result<bool> {
+        let before = self.state;
+        if before.pending.is_some() {
+            return Err(Error::Conflict("the last commit is still waiting for confirmation"));
+        }
+        let problems = v.config.problems();
+        if !problems.is_empty() {
+            return Err(Error::Invalid(problems));
+        }
+        let old_node = join.map(|n| self.system.set_node(n));
+        let mut result = self.system.check(&v.config);
+        if result.is_ok() {
+            result = self.system.apply(&v.config);
+            if result.is_err() {
+                self.go_back(old_node)?;
+            }
+        } else if let Some(n) = old_node {
+            self.system.set_node(n);
+        }
+        result.map_err(Error::Apply)?;
+
+        let path = self.version_path(v.meta.number);
+        if join.is_some() {
+            fs::rename(self.dir.join("versions"), self.dir.join(format!("versions.before-{}", now())))?;
+            fs::create_dir_all(self.dir.join("versions"))?;
+        } else if read::<Version>(&path).ok().flatten().is_some_and(|own| own != *v) {
+            fs::rename(&path, path.with_extension("replaced"))?;
+        }
+        write(&path, v)?;
+        let last = if join.is_some() { v.meta.number } else { before.last.max(v.meta.number) };
+        self.save_state(State { running: v.meta.number, last, pending: None })?;
+        let edits = self.candidate_path().exists();
+        self.discard()?;
+        Ok(edits)
+    }
+
+    fn go_back(&mut self, node: Option<u8>) -> Result<()> {
+        if let Some(n) = node {
+            self.system.set_node(n);
+        }
+        let running = self.running()?;
+        self.system.apply(&running).map_err(Error::Apply)
+    }
+
     /// Keeps a commit that had a time limit.
     pub fn confirm(&mut self) -> Result<()> {
         if self.state.pending.is_none() {
@@ -285,6 +366,7 @@ impl<A: Apply> Store<A> {
     fn save_state(&mut self, s: State) -> Result<()> {
         write(&self.dir.join("state.json"), &s)?;
         self.state = s;
+        self.changes += 1;
         Ok(())
     }
 
@@ -436,6 +518,42 @@ mod tests {
         s.tick(260).unwrap();
         assert_eq!((fake.last().as_str(), s.state().running), ("one", 1));
         assert_eq!(s.commit("admin", "", 300, None).unwrap(), 3, "numbers are never reused");
+    }
+
+    #[test]
+    fn versions_of_the_other_firewall() {
+        let (dir, fake, mut s) = setup();
+        let theirs = |number, name: &str| Version {
+            meta: Meta { number, time: 500, author: "eve".into(), comment: String::new() },
+            config: host(name),
+        };
+        assert_eq!(s.settled().unwrap(), Some((1, 100)));
+        s.set_candidate(&host("edit")).unwrap();
+        assert!(s.adopt(&theirs(4, "four"), None).unwrap(), "edits are lost");
+        assert_eq!((fake.last().as_str(), s.settled().unwrap()), ("four", Some((4, 500))));
+        assert_eq!(s.candidate().unwrap(), host("four"));
+        assert_eq!(s.history().unwrap().len(), 2);
+
+        assert!(matches!(s.adopt(&theirs(5, "bad"), None), Err(Error::Apply(_))));
+        assert_eq!((fake.last().as_str(), s.state().running), ("four", 4));
+
+        // Both committed while they did not see each other.
+        let before = s.changes();
+        assert!(!s.adopt(&theirs(4, "other"), None).unwrap());
+        assert_ne!(s.changes(), before, "same number, other content");
+        assert_eq!(s.running().unwrap(), host("other"));
+        assert!(dir.path().join("versions/4.replaced").exists());
+
+        s.set_candidate(&host("five")).unwrap();
+        assert_eq!(s.commit("admin", "", 600, MINUTE).unwrap(), 5);
+        assert_eq!(s.settled().unwrap(), None);
+        assert!(matches!(s.adopt(&theirs(6, "six"), None), Err(Error::Conflict(_))));
+        s.confirm().unwrap();
+
+        s.adopt(&theirs(2, "pair"), Some(2)).unwrap();
+        assert_eq!((s.history().unwrap().len(), s.state().running), (1, 2));
+        s.set_candidate(&host("next")).unwrap();
+        assert_eq!(s.commit("admin", "", 700, None).unwrap(), 3);
     }
 
     #[test]

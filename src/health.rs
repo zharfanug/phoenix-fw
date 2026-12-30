@@ -115,13 +115,21 @@ impl Reading {
 
 /// Everything that is wrong right now. Texts name the trouble without changing
 /// details, because the same text means the same alert.
-pub fn troubles(c: &Config, r: &Reading, adapters: &[system::Adapter], stopped: &[String], syslog: &[syslog::Status]) -> BTreeSet<String> {
+/// The standby firewall of a pair has no addresses in zones.
+pub fn troubles(
+    c: &Config,
+    active: bool,
+    r: &Reading,
+    adapters: &[system::Adapter],
+    stopped: &[String],
+    syslog: &[syslog::Status],
+) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     for i in &c.interfaces {
         match adapters.iter().find(|a| a.name == i.name.to_string()) {
             None => out.insert(format!("interface {} is missing", i.name)),
             Some(a) if !a.up => out.insert(format!("interface {} has no link", i.name)),
-            Some(a) if a.addresses.is_empty() => out.insert(format!("interface {} has no address", i.name)),
+            Some(a) if a.addresses.is_empty() && (active || i.zone.is_none()) => out.insert(format!("interface {} has no address", i.name)),
             Some(_) => false,
         };
     }
@@ -185,7 +193,15 @@ impl Alerts {
 }
 
 /// The text format of Prometheus. `hits` are sessions by counter name.
-pub fn metrics(c: &Config, version: u32, r: &Reading, alerts: usize, hits: &HashMap<String, u64>, syslog: &[syslog::Status]) -> String {
+pub fn metrics(
+    c: &Config,
+    version: u32,
+    active: bool,
+    r: &Reading,
+    alerts: usize,
+    hits: &HashMap<String, u64>,
+    syslog: &[syslog::Status],
+) -> String {
     let mut o = String::new();
     let mut metric = |name: &str, kind: &str, help: &str, values: Vec<(String, &dyn Display)>| {
         let _ = writeln!(o, "# HELP phoenix_{name} {help}\n# TYPE phoenix_{name} {kind}");
@@ -197,6 +213,7 @@ pub fn metrics(c: &Config, version: u32, r: &Reading, alerts: usize, hits: &Hash
     let label = |k: &str, v: &str| format!("{{{k}=\"{}\"}}", v.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n"));
 
     metric("config_version", "gauge", "Number of the running version.", vec![(none(), &version)]);
+    metric("active", "gauge", "1 if this firewall does the work, 0 on standby.", vec![(none(), &u8::from(active))]);
     metric("alerts", "gauge", "Active alerts.", vec![(none(), &alerts)]);
     metric("uptime_seconds", "gauge", "Time since boot.", vec![(none(), &r.uptime)]);
     metric("cpu_seconds_total", "counter", "Busy time of all processors.", vec![(none(), &r.cpu_seconds)]);
@@ -260,7 +277,7 @@ mod tests {
         let all = [adapter("eth0", true, &["10.0.0.1/24"]), adapter("eth1", false, &["10.0.0.1/24"]), adapter("eth2", true, &[])];
         let r = Reading { disk: Usage { used: 91, total: 100 }, memory: Usage { used: 90, total: 100 }, ..Reading::default() };
         let down = syslog::Status { server: "log".into(), error: Some("timed out".into()), ..Default::default() };
-        let found: Vec<_> = troubles(&config(), &r, &all, &["phoenix-kea".into()], &[down]).into_iter().collect();
+        let found: Vec<_> = troubles(&config(), true, &r, &all, &["phoenix-kea".into()], &[down]).into_iter().collect();
         assert_eq!(
             found,
             [
@@ -305,9 +322,10 @@ mod tests {
         let c = config();
         let r =
             Reading { interfaces: [("eth0".to_string(), Traffic { sent_bytes: 7, ..Traffic::default() })].into(), ..Reading::default() };
-        let text = metrics(&c, 4, &r, 1, &[("rule_r1".to_string(), 9), ("default_deny".to_string(), 2)].into(), &[]);
+        let text = metrics(&c, 4, true, &r, 1, &[("rule_r1".to_string(), 9), ("default_deny".to_string(), 2)].into(), &[]);
         for line in [
             "phoenix_config_version 4",
+            "phoenix_active 1",
             "phoenix_interface_sent_bytes_total{interface=\"eth0\"} 7",
             "phoenix_rule_sessions_total{rule=\"Web\"} 9",
             "phoenix_default_deny_sessions_total 2",

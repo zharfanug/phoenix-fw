@@ -18,6 +18,8 @@ export interface Status {
   now: number;
   /** Number of active alerts. */
   alerts: number;
+  /** One of two firewalls. Changes go to the one named here, if any. */
+  ha: { active: boolean; hostname: string; changes_belong_to: string | null } | null;
 }
 export interface Adapter {
   name: string;
@@ -30,15 +32,17 @@ export interface Adapter {
 class Session {
   me = $state<Me | null>(null);
   config = $state.raw<Config>({});
-  status = $state<Status>({ running: 0, undo_at: null, now: 0, alerts: 0 });
+  status = $state<Status>({ running: 0, undo_at: null, now: 0, alerts: 0, ha: null });
   adapters = $state<Adapter[]>([]);
   /** Difference between the firewall's clock and ours, in seconds. */
   skew = 0;
   #tag = "";
 
   async start() {
-    this.me = (await call<Me>("GET", "me")).data;
-    if (!this.me.codes_required) await this.reload();
+    const me = (await call<Me>("GET", "me")).data;
+    if (!me.codes_required) await this.reload();
+    // Last: it shows the pages, and their forms copy the configuration once.
+    this.me = me;
   }
 
   async reload() {
@@ -52,6 +56,10 @@ class Session {
     this.status = status.data;
     this.skew = status.data.now - Date.now() / 1000;
     this.adapters = adapters.data;
+  }
+
+  async refreshStatus() {
+    this.status = (await call<Status>("GET", "status")).data;
   }
 
   /** Changes a copy of the candidate and saves it. */
@@ -73,7 +81,7 @@ class Session {
   }
 
   canEdit(s: { area: Area; superuser?: boolean }) {
-    return !!this.me && (s.superuser ? this.me.rights.superuser : this.me.rights.edit.includes(s.area));
+    return !!this.me && !this.status.ha?.changes_belong_to && (s.superuser ? this.me.rights.superuser : this.me.rights.edit.includes(s.area));
   }
 }
 

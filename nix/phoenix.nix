@@ -34,6 +34,21 @@ let
       RestartSec = 2;
     };
   };
+  conntrackd = "${pkgs.conntrack-tools}/bin/conntrackd -C /run/phoenix/conntrackd.conf";
+  # keepalived calls it with: INSTANCE, name, new state, priority.
+  role = pkgs.writeShellScript "phoenix-role" ''
+    exec 9> /run/phoenix/ha/lock
+    ${pkgs.util-linux}/bin/flock 9
+    if [ "$3" = MASTER ]; then
+      echo 20 > /run/phoenix/ha/active
+      # Take the sessions of the other firewall over, then send ours to it.
+      for step in -c -f -R -B; do ${conntrackd} $step; done
+    else
+      echo 0 > /run/phoenix/ha/active
+      # Forget old sessions soon, and ask for those of the active firewall.
+      for step in -t -n; do ${conntrackd} $step; done
+    fi
+  '';
 in
 {
   options.services.phoenix = {
@@ -146,8 +161,9 @@ in
         wantedBy = [ "multi-user.target" ];
         requires = [ "phoenix-closed.service" ];
         after = [ "phoenix-closed.service" "systemd-networkd.service" "systemd-tmpfiles-setup.service" "vmware.service" ];
-        path = with pkgs; [ conntrack-tools iproute2 kea nettools nftables nix open-vm-tools-headless shadow systemd tcpdump unbound util-linux zstd ];
+        path = with pkgs; [ conntrack-tools iproute2 kea keepalived nettools nftables nix open-vm-tools-headless shadow systemd tcpdump unbound util-linux zstd ];
         environment = {
+          PHOENIX_ROLE = "${role}";
           PHOENIX_WEB = "${cfg.web}";
           PHOENIX_UPGRADE_KEYS = "${cfg.upgradeKeys}";
           KEA_LOCKFILE_DIR = "/run/phoenix";
@@ -187,6 +203,45 @@ in
         user = "unbound";
         capabilities = [ "CAP_NET_BIND_SERVICE" ];
         writable = [ "/var/lib/unbound" "/run/phoenix-unbound" ];
+      };
+
+      phoenix-keepalived = {
+        description = "Decides which firewall of a pair is active";
+        after = [ "network.target" "phoenix-conntrackd.service" ];
+        unitConfig.StartLimitIntervalSec = 0;
+        serviceConfig = hardening // {
+          ExecStart = "${lib.getExe pkgs.keepalived} --dont-fork --vrrp --use-file /run/phoenix/keepalived.conf --pid /run/phoenix-keepalived/main.pid --vrrp_pid /run/phoenix-keepalived/vrrp.pid";
+          ExecReload = "${pkgs.coreutils}/bin/kill -HUP $MAINPID";
+          RuntimeDirectory = "phoenix-keepalived";
+          CapabilityBoundingSet = [ "CAP_NET_ADMIN" "CAP_NET_RAW" "CAP_SETUID" "CAP_SETGID" ];
+          ReadWritePaths = [ "/run/phoenix/ha" ];
+          # It sets options of its interfaces there.
+          ProtectKernelTunables = false;
+          Restart = "always";
+          RestartSec = 2;
+        };
+      };
+
+      phoenix-conntrackd = {
+        description = "Copies the session table to the other firewall of a pair";
+        after = [ "network.target" ];
+        unitConfig.StartLimitIntervalSec = 0;
+        serviceConfig = hardening // {
+          ExecStart = conntrackd;
+          # Both sides need everything again after a start.
+          ExecStartPost = "-" + pkgs.writeShellScript "phoenix-conntrackd-started" ''
+            for try in $(${pkgs.coreutils}/bin/seq 20); do
+              ${conntrackd} -s > /dev/null 2>&1 && break
+              ${pkgs.coreutils}/bin/sleep 0.1
+            done
+            ${conntrackd} -n
+            ${conntrackd} -B
+          '';
+          RuntimeDirectory = "phoenix-conntrackd";
+          CapabilityBoundingSet = [ "CAP_NET_ADMIN" "CAP_SYS_NICE" ];
+          Restart = "always";
+          RestartSec = 2;
+        };
       };
 
       phoenix-chrony = service {

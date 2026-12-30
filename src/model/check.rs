@@ -32,6 +32,7 @@ impl Config {
             p.push(format!("syslog: the CA certificate is not valid: {e}"));
         }
         self.check_interfaces(&zones, &mut p);
+        self.check_ha(&mut p);
         self.check_routes(&mut p);
         self.check_objects(&mut p);
         check_groups(&self.address_groups, &addresses, &mut p);
@@ -114,6 +115,42 @@ impl Config {
         }
     }
 
+    fn check_ha(&self, p: &mut Vec<String>) {
+        let on = self.ha.link.is_some();
+        for i in &self.interfaces {
+            let w = format!("interface {}", i.name);
+            match (i.address, i.second_address) {
+                (_, Some(_)) if i.zone.is_some() => p.push(format!("{w}: in a zone, both firewalls share one address")),
+                (None, Some(_)) => p.push(format!("{w}: the address of the second firewall needs one of the first")),
+                (Some(a), Some(b)) => {
+                    let net = a.range();
+                    if a.network() != b.network() || a.addr == b.addr || (b.len < 31 && (b.addr == net.first || b.addr == net.last)) {
+                        p.push(format!("{w}: {b} must be another address in {}", a.network()));
+                    }
+                }
+                (Some(_), None) if on && i.zone.is_none() => p.push(format!("{w}: the address of the second firewall is missing")),
+                (None, None) if on && i.zone.is_some() => p.push(format!("{w}: high availability needs a fixed address")),
+                _ => {}
+            }
+        }
+        if !on {
+            return;
+        }
+        match self.ha_link() {
+            None => p.push("high availability: the link is no configured interface".into()),
+            Some(i) if i.zone.is_some() => p.push("high availability: the link must have no zone".into()),
+            Some(i) if i.address.is_none() => p.push("high availability: the link needs fixed addresses".into()),
+            Some(_) => {}
+        }
+        match &self.ha.second_hostname {
+            None => p.push("high availability: the host name of the second firewall is missing".into()),
+            Some(h) if h.to_string().eq_ignore_ascii_case(&self.hostname.to_string()) => {
+                p.push("high availability: both firewalls have the same host name".into());
+            }
+            Some(_) => {}
+        }
+    }
+
     fn check_routes(&self, p: &mut Vec<String>) {
         let mut seen = HashSet::new();
         // The network of a DHCP interface is only known at run time.
@@ -125,7 +162,7 @@ impl Config {
             if !seen.insert((r.destination.to_string(), r.metric)) {
                 p.push(format!("route {}: listed twice with the same metric", r.destination));
             }
-            if self.interfaces.iter().any(|i| i.address.is_some_and(|a| a.addr == r.gateway)) {
+            if self.interfaces.iter().any(|i| i.owns(r.gateway)) {
                 p.push(format!("route {}: the gateway is this firewall", r.destination));
             } else if self.interface_for(r.gateway).is_none() && !any_dhcp {
                 p.push(format!("route {}: gateway {} is on no connected network", r.destination, r.gateway));
@@ -182,7 +219,7 @@ impl Config {
             if !seen.insert(&d.interface) {
                 p.push(format!("{w}: listed twice"));
             }
-            let Some(own) = self.interfaces.iter().find(|i| i.name == d.interface).and_then(|i| i.address) else {
+            let Some((nic, own)) = self.interfaces.iter().find(|i| i.name == d.interface).and_then(|i| Some((i, i.address?))) else {
                 p.push(format!("{w}: the interface needs a fixed address"));
                 continue;
             };
@@ -196,7 +233,7 @@ impl Config {
                 if !own.range().covers(*r) {
                     p.push(format!("{w}: {r} is outside {}", own.network()));
                 }
-                if r.contains(own.addr) {
+                if r.contains(own.addr) || nic.second_address.is_some_and(|a| r.contains(a.addr)) {
                     p.push(format!("{w}: {r} contains the firewall address"));
                 }
                 if d.ranges[..n].iter().any(|o| o.overlaps(*r)) {
@@ -211,7 +248,7 @@ impl Config {
                 if !ips.insert(r.ip) {
                     p.push(format!("{w}: {} is reserved twice", r.ip));
                 }
-                if !own.range().contains(r.ip) || r.ip == own.addr {
+                if !own.range().contains(r.ip) || nic.owns(r.ip) {
                     p.push(format!("{w}: {} cannot be reserved in {}", r.ip, own.network()));
                 }
             }
@@ -285,8 +322,10 @@ mod tests {
             "zones": [{"id": "lan", "name": "LAN"}, {"id": "wan", "name": "WAN"}],
             "interfaces": [
                 {"name": "eth0", "zone": "wan", "mode": "static", "address": "198.51.100.1/24"},
-                {"name": "eth1", "zone": "lan", "mode": "static", "address": "10.1.0.1/24", "allow": ["ping", "dns"]}
+                {"name": "eth1", "zone": "lan", "mode": "static", "address": "10.1.0.1/24", "allow": ["ping", "dns"], "second_address": null},
+                {"name": "eth2", "mode": "static", "address": "169.254.7.1/30", "second_address": "169.254.7.2/30"}
             ],
+            "ha": {"link": "eth2", "second_hostname": "fw2"},
             "routes": [{"destination": "0.0.0.0/0", "gateway": "198.51.100.254"}],
             "addresses": [{"id": "web", "name": "Web", "type": "network", "value": "10.1.0.10"},
                           {"id": "vm", "name": "VM", "type": "mac", "value": "00:50:56:00:00:01"}],
@@ -345,6 +384,17 @@ mod tests {
             ("/ldap_groups/0/role", json!("nope"), "unknown role"),
             ("/ldap_groups/0/group", json!("CN=staff, dc=example,dc=com"), "listed twice"),
             ("/dhcp/0", json!({"interface": "eth1", "ranges": ["10.1.0.100-10.1.0.200"], "register_names": true}), "needs a domain"),
+            ("/ha/link", json!("eth9"), "link is no configured"),
+            ("/ha", json!({"link": "eth1", "second_hostname": "fw2"}), "must have no zone"),
+            ("/ha/second_hostname", json!(null), "host name of the second"),
+            ("/ha/second_hostname", json!("FW1"), "same host name"),
+            ("/interfaces/1/second_address", json!("10.1.0.2/24"), "share one address"),
+            ("/interfaces/2/second_address", json!(null), "second firewall is missing"),
+            ("/interfaces/2/second_address", json!("169.254.7.1/30"), "must be another"),
+            ("/interfaces/2/second_address", json!("169.254.7.2/29"), "must be another"),
+            ("/interfaces/2/address", json!(null), "needs one of the first"),
+            ("/interfaces/0", json!({"name": "eth0", "zone": "wan", "mode": "dhcp"}), "needs a fixed address"),
+            ("/routes/0/gateway", json!("169.254.7.2"), "is this firewall"),
         ];
         for (path, value, want) in cases {
             let mut v = base();
@@ -355,6 +405,17 @@ mod tests {
             };
             assert!(got.contains(want), "{path} = {value}: wanted {want:?}, got {got:?}");
         }
+    }
+
+    #[test]
+    fn each_firewall_of_a_pair_sees_its_own_values() {
+        let c: Config = serde_json::from_value(base()).unwrap();
+        assert_eq!(c.local(1), c);
+        let two = c.local(2);
+        assert_eq!((two.hostname.to_string(), two.interfaces[2].address.unwrap().to_string()), ("fw2".into(), "169.254.7.2/30".into()));
+        assert_eq!(two.interfaces[1], c.interfaces[1], "shared");
+        assert_eq!(two.problems(), Vec::<String>::new());
+        assert_eq!(two.local(2), c);
     }
 
     #[test]

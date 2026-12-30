@@ -45,6 +45,7 @@
       checks.${system} = {
         gateway = test ./nix/test-gateway.nix;
         admins = test ./nix/test-admins.nix;
+        pair = test ./nix/test-pair.nix;
       };
     };
 }

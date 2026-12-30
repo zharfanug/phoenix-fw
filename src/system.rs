@@ -4,7 +4,7 @@
 //! running version, so a stale file can never win.
 
 use crate::{
-    leases,
+    ha, leases,
     lookup::Hop,
     model::*,
     nft::{self, Live},
@@ -20,6 +20,7 @@ use std::{
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::Command,
+    time::Duration,
 };
 
 const HEADER: &str = "# Written by phoenixd. Changes are lost at the next commit.\n";
@@ -30,7 +31,11 @@ pub struct System {
     /// Files of systemd-networkd.
     network: PathBuf,
     leases: PathBuf,
-    /// The configuration in effect.
+    /// Which firewall of a pair this is.
+    node: u8,
+    /// Whether the services of the active firewall run.
+    active: bool,
+    /// The configuration in effect, as this firewall sees it.
     current: Option<Config>,
     /// What the rules and the resolver know of the leases.
     members: HashMap<Id, BTreeSet<Ipv4Addr>>,
@@ -45,6 +50,8 @@ impl Default for System {
             run: "/run/phoenix".into(),
             network: "/run/systemd/network".into(),
             leases: leases::DIR.into(),
+            node: 1,
+            active: true,
             current: None,
             members: HashMap::new(),
             names: BTreeMap::new(),
@@ -119,14 +126,25 @@ pub fn restart() -> Result<(), String> {
     run("systemctl", &["reboot"]).map(drop)
 }
 
+const KEA: &str = "phoenix-kea";
+const CONNTRACKD: &str = "phoenix-conntrackd";
+const KEEPALIVED: &str = "phoenix-keepalived";
+
 /// Which services run besides ours, and whether this configuration needs them.
-fn services(c: &Config) -> [(&'static str, bool); 3] {
-    [("phoenix-unbound", true), ("phoenix-chrony", !c.ntp.is_empty()), ("phoenix-kea", !c.dhcp.is_empty())]
+fn services(c: &Config, active: bool) -> [(&'static str, bool); 5] {
+    let ha = c.ha.link.is_some();
+    [
+        ("phoenix-unbound", true),
+        ("phoenix-chrony", !c.ntp.is_empty()),
+        (KEA, active && !c.dhcp.is_empty()),
+        (CONNTRACKD, ha),
+        (KEEPALIVED, ha),
+    ]
 }
 
 /// Needed services that do not run.
-pub fn stopped(c: &Config) -> Result<Vec<String>, String> {
-    let wanted: Vec<_> = services(c).into_iter().filter(|(_, w)| *w).map(|(unit, _)| unit).collect();
+pub fn stopped(c: &Config, active: bool) -> Result<Vec<String>, String> {
+    let wanted: Vec<_> = services(c, active).into_iter().filter(|(_, w)| *w).map(|(unit, _)| unit).collect();
     // It fails when one does not run, and still prints all states.
     let out = Command::new("systemctl").arg("is-active").args(&wanted).output().map_err(|e| format!("systemctl: {e}"))?;
     let states = String::from_utf8_lossy(&out.stdout).into_owned();
@@ -147,9 +165,40 @@ impl System {
         self.run.join("chrony.conf")
     }
 
+    fn keepalived(&self) -> PathBuf {
+        self.run.join("keepalived.conf")
+    }
+    fn conntrackd(&self) -> PathBuf {
+        self.run.join("conntrackd.conf")
+    }
+    fn ha(&self) -> PathBuf {
+        self.run.join("ha")
+    }
+
+    /// What keepalived last decided.
+    fn is_active(&self, c: &Config) -> bool {
+        c.ha.link.is_none() || ha::is_set(&self.ha(), ha::ACTIVE)
+    }
+
+    /// Starts what only the active firewall runs, or stops it.
+    fn follow_role(&mut self) -> Result<(), String> {
+        let Some(c) = &self.current else { return Ok(()) };
+        let active = self.is_active(c);
+        if active != self.active {
+            let kea = active && !c.dhcp.is_empty();
+            run("systemctl", &[if kea { "start" } else { "stop" }, KEA])?;
+            self.active = active;
+        }
+        Ok(())
+    }
+
     fn missing(c: &Config) -> Result<HashSet<Nic>, String> {
         let present: HashSet<String> = adapters()?.into_iter().map(|a| a.name).collect();
         Ok(c.interfaces.iter().map(|i| &i.name).filter(|n| !present.contains(&n.to_string())).cloned().collect())
+    }
+
+    fn network_file(&self, i: &Interface) -> PathBuf {
+        self.network.join(format!("10-phoenix-{}.network", i.name))
     }
 
     /// Every generated file with its content.
@@ -160,8 +209,12 @@ impl System {
             (self.unbound(), unbound(c)),
             (self.chrony(), chrony(c)),
         ]);
+        let notify = std::env::var("PHOENIX_ROLE").unwrap_or_else(|_| "/bin/true".into());
+        let conf = ha::keepalived(c, self.node, &live.missing, &self.ha(), &notify);
+        out.extend(conf.map(|t| (self.keepalived(), t)));
+        out.extend(ha::conntrackd(c).map(|t| (self.conntrackd(), t)));
         for i in &c.interfaces {
-            out.insert(self.network.join(format!("10-phoenix-{}.network", i.name)), network(c, i));
+            out.insert(self.network_file(i), network(c, i));
         }
         out
     }
@@ -251,17 +304,26 @@ fn put(path: &Path, content: &str) -> io::Result<bool> {
 
 impl Apply for System {
     fn check(&mut self, c: &Config) -> Result<(), String> {
+        let c = &c.local(self.node);
         let missing = Self::missing(c)?;
         if !missing.is_empty() {
             let mut names: Vec<_> = missing.iter().map(Nic::to_string).collect();
             names.sort();
             return Err(format!("this machine has no interface {}", names.join(", ")));
         }
+        if c.ha.link.is_some() {
+            // keepalived tests whether they exist.
+            ha::prepare(&self.ha())?;
+        }
         let files = self.files(c, &Live::default());
         let mut errors = Vec::new();
-        for (path, cmd, args) in
-            [(self.nft(), "nft", &["-c", "-f"][..]), (self.kea(), "kea-dhcp4", &["-t"]), (self.unbound(), "unbound-checkconf", &[])]
-        {
+        let tests = [
+            (self.nft(), "nft", &["-c", "-f"][..]),
+            (self.kea(), "kea-dhcp4", &["-t"]),
+            (self.unbound(), "unbound-checkconf", &[]),
+            (self.keepalived(), "keepalived", &["-t", "-f"]),
+        ];
+        for (path, cmd, args) in tests.into_iter().filter(|(p, ..)| files.contains_key(p)) {
             let test = path.with_extension("check");
             put(&test, &files[&path]).map_err(|e| format!("{}: {e}", test.display()))?;
             let name = test.to_string_lossy();
@@ -273,6 +335,7 @@ impl Apply for System {
 
     /// The rules go first, so nothing new is ever reachable without them.
     fn apply(&mut self, c: &Config) -> Result<(), String> {
+        let c = &c.local(self.node);
         let io = |e: io::Error| format!("write service files: {e}");
         let leases = leases::read(&self.leases, now()).unwrap_or_default();
         let live = Live { missing: Self::missing(c)?, members: leases::members(c, &leases), hits: hits().unwrap_or_default() };
@@ -283,22 +346,55 @@ impl Apply for System {
         run("nft", &["-f", &self.nft().to_string_lossy()])?;
         run("hostname", &[&c.hostname.to_string()])?;
 
+        if c.ha.link.is_some() {
+            ha::prepare(&self.ha())?;
+        } else {
+            // It takes its addresses away, so before networkd sets them.
+            run("systemctl", &["stop", KEEPALIVED])?;
+        }
         let mut network = self.remove_old_networks(&files).map_err(io)?;
-        for (p, content) in files.iter().filter(|(p, _)| p.starts_with(&self.network)) {
-            network |= put(p, content).map_err(io)?;
+        let mut handed_over = Vec::new();
+        for i in &c.interfaces {
+            let path = self.network_file(i);
+            let old = fs::read_to_string(&path).unwrap_or_default();
+            if put(&path, &files[&path]).map_err(io)? {
+                network = true;
+            }
+            // Later, its addresses are those that keepalived has set.
+            if is_shared(c, i) && !old.contains(UNMANAGED) {
+                handed_over.push(i);
+            }
         }
         if network {
             run("networkctl", &["reload"])?;
         }
-        for (path, (unit, wanted)) in [self.unbound(), self.chrony(), self.kea()].into_iter().zip(services(c)) {
-            let changed = put(&path, &files[&path]).map_err(io)?;
+        for i in handed_over.into_iter().filter(|i| !live.missing.contains(&i.name)) {
+            run("ip", &["addr", "flush", "dev", &i.name.to_string()])?;
+        }
+        for i in c.interfaces.iter().filter(|i| is_shared(c, i) && !live.missing.contains(&i.name)) {
+            let name = i.name.to_string();
+            let mtu = i.mtu.unwrap_or(1500).to_string();
+            run("ip", &["link", "set", &name, "mtu", &mtu, "up"])?;
+        }
+        if let Some(a) = c.ha_link().and_then(|i| i.address) {
+            await_address(&a.to_string());
+        }
+        self.active = self.is_active(c);
+        let paths = [self.unbound(), self.chrony(), self.kea(), self.conntrackd(), self.keepalived()];
+        for (path, (unit, wanted)) in paths.into_iter().zip(services(c, self.active)) {
+            let changed = files.get(&path).map_or(Ok(false), |f| put(&path, f)).map_err(io)?;
             // Kea binds to addresses, so it must follow network changes.
-            let verb = match (wanted, changed || (network && unit == "phoenix-kea")) {
+            let verb = match (wanted, changed || (network && unit == KEA)) {
                 (false, _) => "stop",
+                // Stopping it would make the other firewall take over.
+                (true, true) if unit == KEEPALIVED => "reload-or-restart",
                 (true, true) => "restart",
                 (true, false) => "start",
             };
-            run("systemctl", &[verb, unit])?;
+            // A pair works without copied sessions, and an alert tells if they
+            // are not. A failed start must not fail the commit.
+            let wait: &[&str] = if unit == CONNTRACKD { &["--no-block"] } else { &[] };
+            run("systemctl", &[wait, &[verb, unit]].concat())?;
         }
         self.current = Some(c.clone());
         self.repeat_at = 0;
@@ -306,16 +402,58 @@ impl Apply for System {
     }
 
     fn refresh(&mut self, now: u64) -> Result<(), String> {
+        self.follow_role()?;
         self.follow_leases(now)
+    }
+
+    fn active(&self) -> bool {
+        self.active
+    }
+
+    fn set_node(&mut self, node: u8) -> u8 {
+        std::mem::replace(&mut self.node, node)
+    }
+
+    fn import_leases(&mut self, text: &str) -> Result<(), String> {
+        if self.active || self.current.as_ref().is_none_or(|c| self.is_active(c)) {
+            return Ok(());
+        }
+        leases::import(&self.leases, text).map_err(|e| format!("copying DHCP leases: {e}"))
     }
 }
 
+/// networkd works in the background, and some services need the address to
+/// start. Gives up after some seconds: an alert tells what is wrong.
+fn await_address(address: &str) {
+    for _ in 0..50 {
+        if adapters().is_ok_and(|all| all.iter().any(|a| a.addresses.iter().any(|x| x == address))) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    eprintln!("the address {address} is still missing");
+}
+
+/// Whether the address of this interface belongs to the active one of a pair.
+fn is_shared(c: &Config, i: &Interface) -> bool {
+    c.ha.link.is_some() && i.zone.is_some()
+}
+
+const UNMANAGED: &str = "Unmanaged=yes";
+
 fn network(c: &Config, i: &Interface) -> String {
+    if is_shared(c, i) {
+        return format!("{HEADER}[Match]\nName={}\n\n[Link]\n{UNMANAGED}\n", i.name);
+    }
     let mut o = format!("{HEADER}[Match]\nName={}\n", i.name);
     if let Some(m) = i.mtu {
         o += &format!("\n[Link]\nMTUBytes={m}\n");
     }
     o += "\n[Network]\nLinkLocalAddressing=no\nIPv6AcceptRA=no\nLLMNR=no\nMulticastDNS=no\n";
+    if c.ha.link.as_ref() == Some(&i.name) {
+        // The services on it must survive a restart of the other machine.
+        o += "ConfigureWithoutCarrier=yes\nIgnoreCarrierLoss=yes\n";
+    }
     match i.address {
         None => o += "DHCP=ipv4\n\n[DHCPv4]\nUseDNS=no\nUseNTP=no\nUseHostname=no\nUseDomains=no\n",
         Some(a) => {
@@ -484,6 +622,15 @@ mod tests {
         }
         assert!(adapters().unwrap().iter().any(|a| a.name == "tst1" && a.mac.len() == 17));
         s.check(&full()).unwrap();
+        let mut pair = serde_json::to_value(full()).unwrap();
+        pair["interfaces"][0] = json!({"name": "tst0", "mode": "static", "address": "10.9.0.1/30", "second_address": "10.9.0.2/30"});
+        pair["ha"] = json!({"link": "tst0", "second_hostname": "fw2"});
+        let pair: Config = serde_json::from_value(pair).unwrap();
+        assert_eq!(pair.problems(), Vec::<String>::new());
+        for node in [1, 2] {
+            s.set_node(node);
+            s.check(&pair).unwrap();
+        }
         s.check(&Config::empty("phoenix".parse().unwrap())).unwrap();
         for i in ["tst0", "tst1"] {
             run("ip", &["link", "del", i]).unwrap();

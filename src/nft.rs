@@ -13,6 +13,9 @@ use std::{
 /// NFLOG group that receives logged sessions.
 pub const LOG_GROUP: u16 = 1;
 
+/// Port for the session table of the other firewall.
+pub const SESSION_PORT: u16 = 3780;
+
 /// Facts that are not configuration.
 #[derive(Default)]
 pub struct Live {
@@ -84,6 +87,16 @@ impl Renderer<'_> {
             if i.mode == Mode::Dhcp {
                 rule(o, &format!("iifname \"{}\" udp sport 67 udp dport 68 accept", i.name));
             }
+            if let Some(peer) = i.second_address.filter(|_| self.c.ha.link.is_some()) {
+                // The other firewall fetches changes, and on the link it also
+                // tells that it lives (VRRP) and which sessions it has.
+                let from = format!("iifname \"{}\" ip saddr {}", i.name, peer.addr);
+                rule(o, &format!("{from} tcp dport 443 accept"));
+                if self.c.ha.link.as_ref() == Some(&i.name) {
+                    rule(o, &format!("{from} ip protocol vrrp accept"));
+                    rule(o, &format!("{from} udp dport {SESSION_PORT} accept"));
+                }
+            }
             for s in &i.allow {
                 let m = match s {
                     LocalService::Ping => "icmp type echo-request",
@@ -146,13 +159,22 @@ impl Renderer<'_> {
         line(o, format_args!("}}"));
         line(o, format_args!("chain postrouting {{\n\t\ttype nat hook postrouting priority srcnat;"));
         for x in active() {
-            let to = match x.snat {
-                None => continue,
-                Some(Snat::Interface) => "masquerade".into(),
-                Some(Snat::Fixed(a)) => format!("snat to {a}"),
-            };
-            for m in self.matches(&x.from, &x.to, &x.source, &x.destination, &x.services) {
-                rule(o, &format!("{m}{to}"));
+            let Some(snat) = x.snat else { continue };
+            let matches = self.matches(&x.from, &x.to, &x.source, &x.destination, &x.services);
+            if let Snat::Fixed(a) = snat {
+                for m in matches {
+                    rule(o, &format!("{m}snat to {a}"));
+                }
+                continue;
+            }
+            // Masquerading ends all sessions when the address goes away. When a
+            // firewall hands over, it would end them on the other one as well.
+            let there = |z: &Id| x.to == Match::Any || x.to.ids().contains(z);
+            for i in self.c.interfaces.iter().filter(|i| i.zone.as_ref().is_some_and(there)) {
+                let to = i.address.map_or("masquerade".into(), |a| format!("snat to {}", a.addr));
+                for m in &matches {
+                    rule(o, &format!("oifname \"{}\" {m}{to}", i.name));
+                }
             }
         }
         line(o, format_args!("}}"));

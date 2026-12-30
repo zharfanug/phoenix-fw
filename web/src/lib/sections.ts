@@ -117,6 +117,7 @@ export const sections: Record<string, Section> = {
       { key: "zone", label: "Zone", type: "pick", options: () => [["", "None (management)"], ...zones()] },
       { key: "mode", label: "Address from", type: "pick", options: () => [["static", "Fixed"], ["dhcp", "DHCP"]] },
       { key: "address", label: "Address", type: "text", hint: "10.0.0.1/24. Only when fixed." },
+      { key: "second_address", label: "Address of the second firewall", type: "text", detail: true, hint: "Only with high availability, on interfaces without a zone. In zones, the active firewall has the address." },
       { key: "mtu", label: "MTU", type: "number", detail: true },
       { key: "allow", label: "Reachable here", type: "many", options: same("ping", "https", "ssh", "dns", "dhcp"), hint: "Services of the firewall itself." },
       comment,
@@ -168,6 +169,21 @@ export const sections: Record<string, Section> = {
       { key: "hostname", label: "Host name", type: "text", required: true },
       { key: "ntp", label: "Time servers", type: "lines", hint: "One per line." },
       { key: "require_codes", label: "Require login codes", type: "flag", hint: "Whoever has none must set them up at the next login. API tokens need none. Only a superuser can change this." },
+    ],
+  },
+  ha: {
+    tab: "Device",
+    title: "High availability",
+    area: "device",
+    fields: [
+      {
+        key: "link",
+        label: "Link",
+        type: "pick",
+        options: () => [["", "None (a single firewall)"], ...items("interfaces").filter((i) => !i.zone).map((i): Option => [i.name, i.name])],
+        hint: "An interface without a zone, with an address for each firewall. Best a network of its own: whoever is on it can disturb the pair.",
+      },
+      { key: "second_hostname", label: "Host name of the second firewall", type: "text" },
     ],
   },
   roles: {

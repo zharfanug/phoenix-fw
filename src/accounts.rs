@@ -12,7 +12,7 @@ use argon2::{
     password_hash::{PasswordHasher, PasswordVerifier, phc::PasswordHash},
 };
 use rusqlite::{Connection, OptionalExtension, params};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha_crypt::ShaCrypt;
 use sha2::{Digest, Sha256};
 use std::{collections::HashMap, path::Path, sync::Arc};
@@ -73,6 +73,25 @@ pub struct AuditEntry {
     pub source: String,
     pub action: String,
     pub detail: String,
+}
+
+/// What the two firewalls of a pair share: everything but the audit log and
+/// the sessions.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub struct Shared {
+    revision: (u64, u64),
+    admins: Vec<(String, String, String)>,
+    tokens: Vec<(String, String, Vec<u8>)>,
+    mfa: Vec<(String, Vec<u8>, u64)>,
+    secrets: Vec<(String, String)>,
+}
+
+/// How to talk to the other firewall of a pair.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PairKey {
+    pub key: String,
+    /// SHA-256 of the certificate of the other firewall.
+    pub fingerprint: Vec<u8>,
 }
 
 /// Someone whose password was right.
@@ -165,11 +184,99 @@ impl Accounts {
              CREATE TABLE IF NOT EXISTS token (name TEXT PRIMARY KEY, role TEXT NOT NULL, hash BLOB NOT NULL UNIQUE) STRICT;
              CREATE TABLE IF NOT EXISTS mfa (name TEXT PRIMARY KEY, secret BLOB NOT NULL, last INTEGER NOT NULL) STRICT;
              CREATE TABLE IF NOT EXISTS secret (name TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
+             CREATE TABLE IF NOT EXISTS own (name TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
              CREATE TABLE IF NOT EXISTS audit (
                  id INTEGER PRIMARY KEY, time INTEGER NOT NULL, user TEXT NOT NULL,
                  source TEXT NOT NULL, action TEXT NOT NULL, detail TEXT NOT NULL) STRICT;",
         )?;
         Ok(Accounts { db, sessions: HashMap::new(), fails: HashMap::new(), syslog })
+    }
+
+    /// A value that belongs to this firewall alone, not to a pair.
+    fn own<T: serde::de::DeserializeOwned>(&self, name: &str) -> Result<Option<T>> {
+        let q = self.db.query_row("SELECT value FROM own WHERE name = ?1", [name], |r| r.get::<_, String>(0));
+        q.optional()?.map(|v| serde_json::from_str(&v).map_err(|e| Error::Database(e.to_string()))).transpose()
+    }
+
+    fn set_own(&self, name: &str, value: &impl Serialize) -> Result<()> {
+        let value = serde_json::to_string(value).map_err(|e| Error::Database(e.to_string()))?;
+        self.db.execute("INSERT OR REPLACE INTO own VALUES (?1, ?2)", [name, &value])?;
+        Ok(())
+    }
+
+    /// Which firewall of a pair this is, 1 or 2.
+    pub fn node(&self) -> Result<u8> {
+        Ok(self.own("node")?.unwrap_or(1))
+    }
+
+    pub fn set_node(&mut self, node: u8) -> Result<()> {
+        self.set_own("node", &node)
+    }
+
+    pub fn pair(&self) -> Result<Option<PairKey>> {
+        self.own("pair")
+    }
+
+    pub fn set_pair(&mut self, p: &PairKey) -> Result<()> {
+        self.set_own("pair", p)
+    }
+
+    /// Grows with each change of accounts. The higher one of a pair counts;
+    /// the time of the change decides between equal ones.
+    pub fn revision(&self) -> Result<(u64, u64)> {
+        Ok(self.own("revision")?.unwrap_or_default())
+    }
+
+    /// Marks a change that the other firewall must get.
+    fn changed(&self) -> Result<()> {
+        self.set_own("revision", &(self.revision()?.0 + 1, now()))
+    }
+
+    pub fn shared(&self) -> Result<Shared> {
+        fn all<T>(db: &Connection, sql: &str, row: fn(&rusqlite::Row) -> rusqlite::Result<T>) -> Result<Vec<T>> {
+            Ok(db.prepare(sql)?.query_map([], row)?.collect::<rusqlite::Result<_>>()?)
+        }
+        let three = |r: &rusqlite::Row| Ok((r.get(0)?, r.get(1)?, r.get(2)?));
+        Ok(Shared {
+            revision: self.revision()?,
+            admins: all(&self.db, "SELECT name, role, hash FROM admin ORDER BY name", three)?,
+            tokens: all(&self.db, "SELECT name, role, hash FROM token ORDER BY name", |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?,
+            mfa: all(&self.db, "SELECT name, secret, last FROM mfa ORDER BY name", |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?,
+            secrets: all(&self.db, "SELECT name, value FROM secret ORDER BY name", |r| Ok((r.get(0)?, r.get(1)?)))?,
+        })
+    }
+
+    /// Takes over the accounts of the other firewall. Sessions of local
+    /// administrators whose password differs end.
+    pub fn replace(&mut self, s: &Shared) -> Result<()> {
+        if !s.admins.iter().any(|(_, role, _)| role == crate::access::SUPERUSER) {
+            return Err(Error::Refused("the other firewall sent no superuser".into()));
+        }
+        let before: HashMap<_, _> = self.shared()?.admins.into_iter().map(|(name, _, hash)| (name, hash)).collect();
+        // A code that was used here must stay used.
+        let used: HashMap<_, _> = self.shared()?.mfa.into_iter().map(|(name, secret, last)| ((name, secret), last)).collect();
+        let t = self.db.transaction()?;
+        t.execute_batch("DELETE FROM admin; DELETE FROM token; DELETE FROM mfa; DELETE FROM secret;")?;
+        for (name, role, hash) in &s.admins {
+            t.execute("INSERT INTO admin VALUES (?1, ?2, ?3)", [name, role, hash])?;
+        }
+        for (name, role, hash) in &s.tokens {
+            t.execute("INSERT INTO token VALUES (?1, ?2, ?3)", params![name, role, hash])?;
+        }
+        for (name, secret, last) in &s.mfa {
+            let last = used.get(&(name.clone(), secret.clone())).unwrap_or(&0).max(last);
+            t.execute("INSERT INTO mfa VALUES (?1, ?2, ?3)", params![name, secret, last])?;
+        }
+        for (name, value) in &s.secrets {
+            t.execute("INSERT INTO secret VALUES (?1, ?2)", [name, value])?;
+        }
+        let revision = serde_json::to_string(&s.revision).map_err(|e| Error::Database(e.to_string()))?;
+        t.execute("INSERT OR REPLACE INTO own VALUES ('revision', ?1)", [revision])?;
+        t.commit()?;
+        let after: HashMap<_, _> = s.admins.iter().map(|(name, _, hash)| (name, hash)).collect();
+        self.sessions
+            .retain(|_, s| s.groups.is_some() || (after.contains_key(&s.user) && after.get(&s.user).copied() == before.get(&s.user)));
+        Ok(())
     }
 
     pub fn list(&self) -> Result<Vec<Account>> {
@@ -191,12 +298,13 @@ impl Accounts {
         let token = random_text();
         let sql = "INSERT INTO token VALUES (?1, ?2, ?3) ON CONFLICT (name) DO UPDATE SET role = ?2, hash = ?3";
         self.db.execute(sql, params![name, role, token_key(&token)])?;
+        self.changed()?;
         Ok(token)
     }
 
     pub fn delete_token(&mut self, name: &str) -> Result<()> {
         let n = self.db.execute("DELETE FROM token WHERE name = ?1", [name])?;
-        if n == 0 { Err(Error::Refused("there is no such token".into())) } else { Ok(()) }
+        if n == 0 { Err(Error::Refused("there is no such token".into())) } else { self.changed() }
     }
 
     /// The account an API token stands for. The colon keeps its name apart from
@@ -238,6 +346,7 @@ impl Accounts {
         }
         let sql = "INSERT INTO admin VALUES (?1, ?2, ?3) ON CONFLICT (name) DO UPDATE SET role = ?2, hash = ?3";
         self.db.execute(sql, params![name, role, new_hash])?;
+        self.changed()?;
         if password.is_some() {
             self.sessions.retain(|_, s| s.user != name);
         }
@@ -258,6 +367,7 @@ impl Accounts {
             return Err(Error::Refused("there is no such administrator".into()));
         }
         self.db.execute("DELETE FROM mfa WHERE name = ?1", [name])?;
+        self.changed()?;
         self.sessions.retain(|_, s| s.user != name);
         Ok(())
     }
@@ -396,7 +506,7 @@ impl Accounts {
         let name = s.user.clone();
         // Another session may have finished first.
         let n = self.db.execute("INSERT OR IGNORE INTO mfa VALUES (?1, ?2, ?3)", params![name, secret, step])?;
-        if n == 0 { Err(Error::Refused("codes are already on".into())) } else { Ok(()) }
+        if n == 0 { Err(Error::Refused("codes are already on".into())) } else { self.changed() }
     }
 
     /// Turns the own codes off. Needs a last one.
@@ -407,7 +517,7 @@ impl Accounts {
 
     pub fn delete_mfa(&mut self, name: &str) -> Result<()> {
         let n = self.db.execute("DELETE FROM mfa WHERE name = ?1", [name])?;
-        if n == 0 { Err(Error::Refused("this account has no codes".into())) } else { Ok(()) }
+        if n == 0 { Err(Error::Refused("this account has no codes".into())) } else { self.changed() }
     }
 
     /// Password of the account that searches the directory. Empty if not set.
@@ -418,7 +528,7 @@ impl Accounts {
 
     pub fn set_bind_password(&mut self, password: &str) -> Result<()> {
         self.db.execute("INSERT OR REPLACE INTO secret VALUES ('ldap', ?1)", [password])?;
-        Ok(())
+        self.changed()
     }
 
     pub fn logout(&mut self, token: &str) {
@@ -578,6 +688,48 @@ mod tests {
         let t = a.finish_login(&user, None, "ip", 0).unwrap();
         c.ldap_groups.clear();
         assert_eq!(a.session(&t, 1, &c).unwrap(), None, "no role left");
+    }
+
+    #[test]
+    fn sharing_with_the_other_firewall() {
+        let (mut a, mut b) = (open(), open());
+        let start = a.revision().unwrap().0;
+        let token = a.set_token("ci", "readonly").unwrap();
+        a.set("eve", "readonly", Some(PW)).unwrap();
+        a.delete("bob").unwrap();
+        a.set_bind_password("secret").unwrap();
+        assert_eq!(a.revision().unwrap().0, start + 4);
+
+        b.set_node(2).unwrap();
+        let bob = login(&mut b, "bob", PW, None, "ip", 0).unwrap();
+        b.replace(&a.shared().unwrap()).unwrap();
+        assert_eq!(b.shared().unwrap(), a.shared().unwrap());
+        assert_eq!((b.node().unwrap(), a.node().unwrap()), (2, 1), "not shared");
+        assert_eq!(role(&mut b, &bob, 0), None, "deleted");
+        assert!(b.token(&token).unwrap().is_some());
+
+        // Taking changes over keeps people logged in, unless the password is new.
+        let eve = login(&mut b, "eve", PW, None, "ip", 0).unwrap();
+        let revision = b.revision().unwrap();
+        assert_eq!(revision, a.revision().unwrap(), "logins are no change");
+        a.set("eve", "superuser", None).unwrap();
+        b.replace(&a.shared().unwrap()).unwrap();
+        assert_eq!(role(&mut b, &eve, 0).unwrap(), "superuser");
+
+        // Codes used on one firewall stay used there.
+        let session = login(&mut a, "eve", PW, None, "ip", 3000).unwrap();
+        let secret = a.new_mfa(&session).unwrap();
+        a.confirm_mfa(&session, &totp::code(&secret, 100), 3000).unwrap();
+        b.replace(&a.shared().unwrap()).unwrap();
+        let next = totp::code(&secret, 102);
+        login(&mut b, "eve", PW, Some(&next), "ip", 3060).unwrap();
+        a.set("eve", "superuser", Some("another long password")).unwrap();
+        b.replace(&a.shared().unwrap()).unwrap();
+        assert_eq!(role(&mut b, &eve, 0), None);
+        assert_eq!(login(&mut b, "eve", "another long password", Some(&next), "ip", 3060), Err(Error::WrongCode));
+
+        let nobody = Shared { admins: vec![], ..a.shared().unwrap() };
+        assert!(b.replace(&nobody).is_err());
     }
 
     #[test]

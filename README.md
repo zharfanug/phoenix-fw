@@ -13,6 +13,7 @@ Status: early development, not ready for production.
 - Traffic log with search, session count per rule, policy test, packet capture
 - Administrators from LDAP (FreeIPA, Active Directory) by group, login codes (TOTP)
 - Alerts, syslog forwarding (UDP, TCP, TLS), metrics for Prometheus
+- Two firewalls as a pair: when one fails, the other goes on with the same sessions
 - Signed upgrades. A release that does not start is replaced by the old one
 - Web interface and REST API, administrators with roles, API tokens, audit log
 
@@ -43,6 +44,26 @@ cloud-init drive before the first start:
 
 The VM name becomes the host name, and the user is always `admin`.
 
+## Two firewalls
+One is active, the other takes over within about 4 seconds, with the same addresses,
+sessions, DHCP leases, configuration and administrators. You need two VMs with the
+same adapters in the same order, on different hosts, and one more network between them.
+
+1. On the first, add an interface without a zone for the link, with an address for
+   each firewall, such as `169.254.7.1/30` and `169.254.7.2/30`. Give the other
+   interfaces without a zone a second address too. Interfaces in zones need fixed
+   addresses; the active firewall has them.
+2. Under Device > High availability choose the link and the second host name. Commit.
+   Traffic stops for a few seconds.
+3. Press "Let a firewall join" and enter the code on the second one, on the same page.
+
+Changes are made on the active firewall and copied when they are committed, or
+confirmed if they had a time limit. The logs of each firewall stay on it.
+
+To upgrade without an interruption, upgrade the standby one, suspend the active one,
+and then upgrade that. To go back to one firewall, delete the other VM first and then
+turn high availability off.
+
 ## Upgrade
 Under Device > Releases, install an `.upgrade` file and restart. Only files signed
 with a key in `nix/upgrade-keys` are accepted. To sign your own builds, make a key,
@@ -63,7 +84,7 @@ new password for the web interface and turns the login codes of `admin` off.
 
 ## Test
     tests/run.sh        # unit tests, packets through real rules, a real LDAP server
-    nix/run.sh check    # virtual networks: a gateway, and directory logins
+    nix/run.sh check    # virtual networks: a gateway, directory logins, a pair
     nix/run.sh boot     # the disk image: boot, login, resize, upgrades
 
 ## License

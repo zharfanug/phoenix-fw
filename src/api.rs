@@ -5,12 +5,13 @@ use crate::{
     accounts::{self, Account, Accounts, User},
     capture,
     diff::diff,
-    directory,
+    directory, ha,
     health::{self, Alerts, Reading},
     leases,
     logs::{self, Filter},
     lookup::{self, Question},
-    model::{Config, Protocol},
+    model::{Config, HostPort, Protocol},
+    pair::{self, Pair},
     release,
     store::{self, Apply, Store, now},
     syslog::Forwarder,
@@ -20,10 +21,11 @@ use axum::{
     Json, Router,
     body::{Body as HttpBody, Bytes},
     extract::{
-        ConnectInfo, DefaultBodyLimit, FromRequestParts, Path, Query, State,
+        ConnectInfo, DefaultBodyLimit, FromRequestParts, Path, Query, Request, State,
         rejection::{JsonRejection, QueryRejection},
     },
-    http::{HeaderMap, HeaderValue, StatusCode, header, request::Parts},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header, request::Parts},
+    middleware::Next,
     response::{IntoResponse, Response},
     routing::{delete, get, post, put},
 };
@@ -35,7 +37,7 @@ use std::{
     collections::HashMap,
     fs,
     io::{self, Read},
-    net::{Ipv4Addr, SocketAddr},
+    net::{Ipv4Addr, SocketAddr, ToSocketAddrs},
     path::PathBuf,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
@@ -51,6 +53,7 @@ pub struct App<A> {
     pub data: PathBuf,
     pub syslog: Arc<Forwarder>,
     pub alerts: Mutex<Alerts>,
+    pub pair: Mutex<Pair>,
 }
 
 impl<A> App<A> {
@@ -268,14 +271,141 @@ pub fn router<A: Apply + Send + 'static>(app: Arc<App<A>>) -> Router {
         .route("/releases", get(releases::<A>).post(install_release::<A>))
         .route("/releases/{n}/choose", post(choose_release::<A>))
         .route("/restart", post(restart::<A>))
+        .route("/ha", get(ha_status::<A>))
+        .route("/ha/code", post(ha_code::<A>))
+        .route("/ha/join", post(ha_join::<A>))
+        .route("/ha/suspend", post(ha_suspend::<A>))
+        .route("/ha/accept", post(ha_accept::<A>))
+        .route("/ha/sync", post(ha_sync::<A>))
         .fallback(|| async { ApiError::new(StatusCode::NOT_FOUND, "no such API call") })
         .layer(DefaultBodyLimit::max(16 << 20))
+        .layer(axum::middleware::from_fn_with_state(app.clone(), only_on_active::<A>))
         .layer(axum::middleware::map_response(|mut r: Response| async {
             r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
             r
         }))
         .with_state(app);
     Router::new().nest("/api/v1", api)
+}
+
+/// Changes made on the standby firewall of a pair would be lost, so only what
+/// concerns that machine itself is allowed there.
+async fn only_on_active<A: Send + 'static>(State(app): Ctx<A>, request: Request, next: Next) -> Response {
+    const OWN: [&str; 7] = ["/login", "/logout", "/ldap/test", "/releases", "/restart", "/ha", "/commit/confirm"];
+    let path = request.uri().path();
+    let path = path.strip_prefix("/api/v1").unwrap_or(path);
+    let own = OWN.iter().any(|p| path.strip_prefix(p).is_some_and(|rest| rest.is_empty() || rest.starts_with('/')));
+    if request.method() != Method::GET && !own {
+        let active = lock(&app.pair).status.changes_belong_to().map(String::from);
+        if let Some(name) = active {
+            let text = format!("this firewall is on standby, make changes on {name}");
+            return ApiError::new(StatusCode::CONFLICT, text).into_response();
+        }
+    }
+    next.run(request).await
+}
+
+async fn ha_status<A: Apply + Send + 'static>(State(app): Ctx<A>, _: Admin) -> Reply {
+    ok(&lock(&app.pair).status)
+}
+
+fn refused(e: String) -> ApiError {
+    ApiError::new(StatusCode::BAD_REQUEST, e)
+}
+
+async fn ha_code<A: Apply + Send + 'static>(State(app): Ctx<A>, admin: Admin) -> Reply {
+    admin.superuser()?;
+    blocking(&app, move |app| {
+        admin.audit(app, "create pairing code", "")?;
+        ok(json!({"code": pair::new_code(app).map_err(refused)?}))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Join {
+    address: HostPort,
+    code: String,
+}
+
+/// Replaces the configuration and the accounts of this firewall by those of
+/// the other one.
+async fn ha_join<A: Apply + Send + 'static>(State(app): Ctx<A>, admin: Admin, body: Body<Join>) -> Reply {
+    admin.superuser()?;
+    let Json(j) = body?;
+    blocking(&app, move |app| {
+        let host = j.address.host.to_string();
+        admin.audit(app, "join a pair", &host)?;
+        let address = (host.as_str(), j.address.port.unwrap_or(443)).to_socket_addrs().ok().and_then(|mut a| a.next());
+        let address = address.ok_or_else(|| refused(format!("{host} has no address")))?;
+        if let Err(e) = pair::join(app, address, &j.code) {
+            admin.audit(app, "join a pair failed", &e)?;
+            return Err(refused(e));
+        }
+        ok(json!({}))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Suspend {
+    suspended: bool,
+}
+
+/// Until the next start of this machine.
+async fn ha_suspend<A: Apply + Send + 'static>(State(app): Ctx<A>, admin: Admin, body: Body<Suspend>) -> Reply {
+    admin.superuser()?;
+    let Json(s) = body?;
+    blocking(&app, move |app| {
+        if !lock(&app.pair).status.configured {
+            return Err(refused("high availability is off".into()));
+        }
+        admin.audit(app, if s.suspended { "suspend" } else { "resume" }, "")?;
+        ok(ha::suspend(ha::DIR.as_ref(), s.suspended).map_err(refused)?)
+    })
+    .await
+}
+
+/// Another firewall wants to join. The code is its password.
+async fn ha_accept<A: Apply + Send + 'static>(
+    State(app): Ctx<A>,
+    ConnectInfo(from): ConnectInfo<SocketAddr>,
+    body: Body<pair::Request>,
+) -> Reply {
+    let Json(r) = body?;
+    blocking(&app, move |app| {
+        let source = from.ip().to_string();
+        lock(&app.accounts).attempt(&source, now())?;
+        let result = pair::accept(app, &r);
+        let mut a = lock(&app.accounts);
+        match result {
+            Ok(accepted) => {
+                a.forgive(&source);
+                a.audit("system", &source, "firewall joined", "")?;
+                ok(accepted)
+            }
+            Err(e) => {
+                a.audit("system", &source, "firewall join failed", &e)?;
+                Err(refused(e))
+            }
+        }
+    })
+    .await
+}
+
+async fn ha_sync<A: Apply + Send + 'static>(State(app): Ctx<A>, headers: HeaderMap, body: Body<pair::Report>) -> Reply {
+    let failed = |e: String| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e);
+    let key = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()?.strip_prefix("Bearer ")).unwrap_or_default().to_string();
+    let theirs = body.map(|Json(r)| r);
+    blocking(&app, move |app| {
+        if !pair::is_peer(app, &key).map_err(failed)? {
+            return Err(ApiError::new(StatusCode::UNAUTHORIZED, "not the other firewall"));
+        }
+        ok(pair::answer(app, &theirs?).map_err(failed)?)
+    })
+    .await
 }
 
 #[derive(Deserialize)]
@@ -479,7 +609,9 @@ async fn status<A: Apply + Send + 'static>(State(app): Ctx<A>, _: Admin) -> Repl
     blocking(&app, |app| {
         let s = lock(&app.store).state();
         let alerts = lock(&app.alerts).active().len();
-        ok(json!({"running": s.running, "undo_at": s.pending.map(|p| p.until), "now": now(), "alerts": alerts, "release": release::running()}))
+        let pair = lock(&app.pair).status.clone();
+        let ha = pair.configured.then(|| json!({"active": pair.report.active, "hostname": pair.report.hostname, "changes_belong_to": pair.changes_belong_to()}));
+        ok(json!({"ha": ha, "running": s.running, "undo_at": s.pending.map(|p| p.until), "now": now(), "alerts": alerts, "release": release::running()}))
     })
     .await
 }
@@ -496,12 +628,12 @@ async fn health<A: Apply + Send + 'static>(State(app): Ctx<A>, _: Admin) -> Repl
 /// For Prometheus, with an API token.
 async fn metrics<A: Apply + Send + 'static>(State(app): Ctx<A>, _: Admin) -> Reply {
     blocking(&app, |app| {
-        let store = lock(&app.store);
-        let (config, version) = (store.running()?, store.state().running);
+        let mut store = lock(&app.store);
+        let (config, version, active) = (store.running()?, store.state().running, store.system().active());
         drop(store);
         let alerts = lock(&app.alerts).active().len();
         let hits = system::hits().unwrap_or_default();
-        let text = health::metrics(&config, version, &Reading::take(&config, &app.data), alerts, &hits, &app.syslog.status());
+        let text = health::metrics(&config, version, active, &Reading::take(&config, &app.data), alerts, &hits, &app.syslog.status());
         Ok(([(header::CONTENT_TYPE, HeaderValue::from_static("text/plain; version=0.0.4"))], text).into_response())
     })
     .await
@@ -664,6 +796,7 @@ async fn commit<A: Apply + Send + 'static>(State(app): Ctx<A>, admin: Admin, bod
         let mut store = lock(&app.store);
         admin.may_edit_something()?;
         admin.may_change(&store.running()?, &store.candidate()?)?;
+        lock(&app.pair).status.may_commit(&store.running()?, &store.candidate()?).map_err(|e| ApiError::new(StatusCode::CONFLICT, e))?;
         admin.audit(app, "commit", &c.comment)?;
         match store.commit(&admin.account.name, &c.comment, now(), c.undo_after_seconds.map(Duration::from_secs)) {
             Ok(n) => ok(json!({"version": n})),
@@ -990,6 +1123,71 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn standby_takes_no_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), Fake, Config::empty("phoenix".parse().unwrap())).unwrap();
+        let mut a = Accounts::open(&dir.path().join("state.db"), Arc::default()).unwrap();
+        a.set("root", "superuser", Some(PW)).unwrap();
+        a.set("view", "readonly", Some(PW)).unwrap();
+        let state = Arc::new(App {
+            store: store.into(),
+            accounts: a.into(),
+            data: dir.path().into(),
+            syslog: Arc::default(),
+            alerts: Mutex::default(),
+            pair: Mutex::default(),
+        });
+        let app = router(state.clone());
+        let nobody = Client { app: app.clone(), cookie: String::new() };
+        nobody.expect(401, "GET", "ha", Value::Null).await;
+        nobody.expect(401, "POST", "ha/sync", json!({})).await;
+        for path in ["ha/code", "ha/join", "ha/suspend"] {
+            nobody.expect(401, "POST", path, json!({})).await;
+            Client::login(&app, "view").await.expect(403, "POST", path, json!({})).await;
+        }
+        let root = Client::login(&app, "root").await;
+        root.expect(400, "POST", "ha/code", json!({})).await;
+        root.expect(400, "POST", "ha/suspend", json!({"suspended": true})).await;
+        root.put(200, |c| c["hostname"] = json!("fw1")).await;
+
+        let other = pair::Report { hostname: "fw2".into(), active: true, ..pair::Report::default() };
+        {
+            let s = &mut lock(&state.pair).status;
+            (s.configured, s.paired) = (true, true);
+            s.peer = Some(pair::Peer { report: other, seen: now(), on_link: true });
+        }
+        for (method, path) in [
+            ("PUT", "candidate"),
+            ("DELETE", "candidate"),
+            ("POST", "commit"),
+            ("POST", "versions/1/load"),
+            ("PUT", "admins/eve"),
+            ("DELETE", "admins/view"),
+            ("PUT", "tokens/ci"),
+            ("PUT", "me/password"),
+            ("POST", "me/mfa"),
+            ("PUT", "ldap/password"),
+        ] {
+            let e = root.expect(409, method, path, json!({})).await;
+            assert!(e["error"].as_str().unwrap().ends_with("make changes on fw2"), "{e}");
+        }
+        assert_eq!(root.expect(200, "GET", "status", Value::Null).await["ha"]["changes_belong_to"], "fw2");
+        root.expect(200, "GET", "candidate", Value::Null).await;
+        let root = Client::login(&app, "root").await;
+        root.expect(200, "POST", "logout", json!({})).await;
+
+        // The other one is gone, so this one takes changes again.
+        lock(&state.pair).status.peer.as_mut().unwrap().seen = 0;
+        let root = Client::login(&app, "root").await;
+        root.expect(200, "POST", "commit", json!({})).await;
+
+        for _ in 0..5 {
+            nobody.expect(400, "POST", "ha/accept", json!({"secret": "x", "fingerprint": [], "release": ""})).await;
+        }
+        nobody.expect(429, "POST", "ha/accept", json!({"secret": "x", "fingerprint": [], "release": ""})).await;
+    }
+
+    #[tokio::test]
     async fn roles_and_commits() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path(), Fake, Config::empty("phoenix".parse().unwrap())).unwrap();
@@ -1002,6 +1200,7 @@ mod tests {
             data: dir.path().into(),
             syslog: Arc::default(),
             alerts: Mutex::default(),
+            pair: Mutex::default(),
         }));
 
         let nobody = Client { app: app.clone(), cookie: format!("{COOKIE}=guess") };

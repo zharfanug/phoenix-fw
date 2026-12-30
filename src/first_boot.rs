@@ -89,6 +89,7 @@ impl Settings {
         let mut c = Config::empty(self.hostname.as_deref().unwrap_or("phoenix").parse()?);
         let address = self.address.as_deref().map(str::parse::<Cidr>).transpose()?;
         c.interfaces.push(Interface {
+            second_address: None,
             name: self.management(adapters).ok_or("this machine has no network adapter")?.parse()?,
             zone: None,
             mode: if address.is_some() { Mode::Static } else { Mode::Dhcp },

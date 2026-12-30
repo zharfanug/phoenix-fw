@@ -31,6 +31,8 @@ pub struct Config {
     #[serde(default)]
     pub syslog: Syslog,
     #[serde(default)]
+    pub ha: Ha,
+    #[serde(default)]
     pub zones: Vec<Zone>,
     #[serde(default)]
     pub interfaces: Vec<Interface>,
@@ -64,6 +66,7 @@ impl Config {
             ldap: Ldap::default(),
             ldap_groups: vec![],
             syslog: Syslog::default(),
+            ha: Ha::default(),
             zones: vec![],
             interfaces: vec![],
             routes: vec![],
@@ -77,6 +80,39 @@ impl Config {
             dns: Dns::default(),
         }
     }
+
+    /// The configuration as firewall 1 or 2 of a pair sees it: `hostname` and
+    /// `address` are its own, the `second_` ones those of the other.
+    pub fn local(&self, node: u8) -> Config {
+        let mut c = self.clone();
+        if node == 2 && c.ha.link.is_some() {
+            if let Some(h) = &mut c.ha.second_hostname {
+                std::mem::swap(h, &mut c.hostname);
+            }
+            for i in c.interfaces.iter_mut().filter(|i| i.second_address.is_some()) {
+                std::mem::swap(&mut i.address, &mut i.second_address);
+            }
+        }
+        c
+    }
+
+    /// With high availability, the link between the two firewalls.
+    pub fn ha_link(&self) -> Option<&Interface> {
+        let link = self.ha.link.as_ref()?;
+        self.interfaces.iter().find(|i| i.name == *link)
+    }
+}
+
+/// Two firewalls with this same configuration, of which one is active. Off
+/// without a link.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Ha {
+    /// The interface between the two. It has no zone.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub link: Option<Nic>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub second_hostname: Option<HostName>,
 }
 
 /// What administrators with this role may edit. `superuser` and `readonly`
@@ -168,6 +204,10 @@ pub struct Interface {
     pub mode: Mode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub address: Option<Cidr>,
+    /// Address of the second firewall of a pair, on interfaces without a zone.
+    /// Addresses in zones belong to whichever is active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub second_address: Option<Cidr>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mtu: Option<u16>,
     /// Services of the firewall itself that hosts here may use.
@@ -175,6 +215,13 @@ pub struct Interface {
     pub allow: BTreeSet<LocalService>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub comment: String,
+}
+
+impl Interface {
+    /// Whether this is an address of the firewall, or of the other one.
+    pub fn owns(&self, ip: Ipv4Addr) -> bool {
+        [self.address, self.second_address].iter().flatten().any(|a| a.addr == ip)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

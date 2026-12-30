@@ -12,8 +12,9 @@ use phoenixd::{
     logs::{self, Names},
     model::Config,
     nft::{self, Live},
+    pair::{self, Memory},
     release,
-    store::{Store, now},
+    store::{Apply, Store, now},
     syslog::{Forwarder, Severity},
     system::{self, System},
     web,
@@ -71,9 +72,11 @@ fn reset_admin() -> Res {
 #[tokio::main]
 async fn serve() -> Res {
     let data = Path::new(DATA);
-    let mut store = Store::open(data, System::default(), Config::empty("phoenix".parse()?))?;
+    fs::create_dir_all(data)?;
     let syslog = Arc::new(Forwarder::default());
     let mut accounts = Accounts::open(&data.join("state.db"), syslog.clone())?;
+    let mut store = Store::open(data, System::default(), Config::empty("phoenix".parse()?))?;
+    store.system().set_node(accounts.node()?);
     let before = store.state().running;
     let mut works = true;
     if before == 0 {
@@ -81,7 +84,7 @@ async fn serve() -> Res {
     } else {
         let result = store.boot();
         if let Ok(c) = store.running() {
-            syslog.configure(&c);
+            syslog.configure(&c.local(accounts.node()?));
         }
         report_undo(&mut accounts, before, store.state().running);
         if let Some(n) = store.unreadable() {
@@ -97,14 +100,21 @@ async fn serve() -> Res {
 
     show_issue(data);
 
-    let app = Arc::new(App { store: store.into(), accounts: accounts.into(), data: data.into(), syslog, alerts: Alerts::default().into() });
+    let app = Arc::new(App {
+        store: store.into(),
+        accounts: accounts.into(),
+        data: data.into(),
+        syslog,
+        alerts: Alerts::default().into(),
+        pair: Mutex::default(),
+    });
     let (names, mut seen) = (app.clone(), 0);
     let new_names = move || {
         // A commit holds the lock for a while. The next batch asks again.
         let store = names.store.try_lock().ok()?;
-        let running = store.state().running;
-        let c = (running != seen).then(|| store.running().ok())??;
-        seen = running;
+        let changes = store.changes();
+        let c = (changes != seen).then(|| store.running().ok())??;
+        seen = changes;
         Some(Names::new(&c))
     };
     // A damaged log must not stop the firewall.
@@ -113,6 +123,8 @@ async fn serve() -> Res {
     }
     let timer = app.clone();
     std::thread::spawn(move || watch(&timer));
+    let timer = app.clone();
+    std::thread::spawn(move || follow_pair(&timer));
 
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let tls = tls(&data.join("tls-cert.pem"), &data.join("tls-key.pem")).await?;
@@ -142,7 +154,8 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// What the firewall does by itself, every second.
 fn watch(app: &App<System>) {
     let mut last: Option<String> = None;
-    let mut config = (0, Config::empty("phoenix".parse().expect("a valid name")));
+    let mut config = (0, 0, Config::empty("phoenix".parse().expect("a valid name")));
+    let mut active = None;
     for second in 1..=u64::MAX {
         std::thread::sleep(Duration::from_secs(1));
         let mut store = lock(&app.store);
@@ -150,13 +163,23 @@ fn watch(app: &App<System>) {
         let undo = store.tick(now()).err().map(|e| format!("undoing the unconfirmed commit failed: {e}"));
         let follow = store.refresh(now()).err().map(|e| format!("following DHCP leases failed: {e}"));
         let running = store.state().running;
-        if running != config.0
+        let is_active = store.system().active();
+        let node = lock(&app.accounts).node().unwrap_or(config.1);
+        let changes = store.changes();
+        if (changes, node) != (config.0, config.1)
             && let Ok(c) = store.running()
         {
+            let c = c.local(node);
             app.syslog.configure(&c);
-            config = (running, c);
+            config = (changes, node, c);
         }
         drop(store);
+        if config.2.ha.link.is_some() && active.replace(is_active) != Some(is_active) {
+            let what = if is_active { "became active" } else { "became standby" };
+            if let Err(e) = lock(&app.accounts).event(Severity::Notice, what, "") {
+                eprintln!("{what}, not recorded: {e}");
+            }
+        }
         report_undo(&mut lock(&app.accounts), before, running);
 
         // Say it once, not every second.
@@ -168,16 +191,33 @@ fn watch(app: &App<System>) {
         }
         last = error;
         if second % health::INTERVAL == 0 {
-            look(app, &config.1, last.as_deref());
+            look(app, &config.2, is_active, last.as_deref());
         }
     }
 }
 
+/// Keeps the other firewall of a pair the same as this one.
+fn follow_pair(app: &App<System>) {
+    let mut memory = Memory::new(Config::empty("phoenix".parse().expect("a valid name")));
+    let mut last = None;
+    loop {
+        std::thread::sleep(Duration::from_secs(1));
+        let error = pair::step(app, &mut memory).err();
+        if error != last
+            && let Some(e) = &error
+        {
+            eprintln!("comparing with the other firewall failed: {e}, trying again");
+        }
+        last = error;
+    }
+}
+
 /// Finds out what is wrong and records what changed.
-fn look(app: &App<System>, c: &Config, error: Option<&str>) {
+fn look(app: &App<System>, c: &Config, active: bool, error: Option<&str>) {
     let adapters = system::adapters().unwrap_or_default();
-    let stopped = system::stopped(c).unwrap_or_default();
-    let mut troubles = health::troubles(c, &Reading::take(c, &app.data), &adapters, &stopped, &app.syslog.status());
+    let stopped = system::stopped(c, active).unwrap_or_default();
+    let mut troubles = health::troubles(c, active, &Reading::take(c, &app.data), &adapters, &stopped, &app.syslog.status());
+    troubles.extend(lock(&app.pair).status.troubles());
     // Without the details, which may change each time.
     troubles.extend(error.and_then(|e| Some(e.split_once(':')?.0.to_string())));
     let (raised, over) = lock(&app.alerts).update(now(), &troubles);

@@ -7,6 +7,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fs, io,
     net::Ipv4Addr,
+    os::unix::fs::MetadataExt,
     path::Path,
 };
 
@@ -32,6 +33,12 @@ pub struct Lease {
 /// Kea appends to one file and replaces it by a cleaned one from time to time.
 /// The order is the one Kea itself uses at start: the later entry wins.
 pub fn read(dir: &Path, now: u64) -> io::Result<Vec<Lease>> {
+    let all: BTreeMap<_, _> = lines(dir)?.iter().filter_map(|l| parse(l)).collect();
+    Ok(all.into_values().flatten().filter(|l| l.expires > now).collect())
+}
+
+/// The lines of all files, oldest first.
+fn lines(dir: &Path) -> io::Result<Vec<String>> {
     let part = |suffix: &str| match fs::read_to_string(dir.join(format!("{FILE}{suffix}"))) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         r => r.map(Some),
@@ -41,13 +48,38 @@ pub fn read(dir: &Path, now: u64) -> io::Result<Vec<Lease>> {
         None => [part(".2")?, part(".1")?].into_iter().flatten().collect(),
     };
     parts.extend(part("")?);
-    let mut all = BTreeMap::new();
-    for line in parts.iter().flat_map(|p| p.lines()) {
-        if let Some((ip, lease)) = parse(line) {
-            all.insert(ip, lease);
+    Ok(parts.iter().flat_map(|p| p.lines()).map(String::from).collect())
+}
+
+/// All entries as one short file, for the other firewall of a pair.
+pub fn export(dir: &Path) -> io::Result<String> {
+    let mut head = String::new();
+    let mut last = BTreeMap::new();
+    for line in lines(dir)? {
+        if line.starts_with("address,") {
+            head = line;
+        } else if let Some((ip, _)) = parse(&line) {
+            last.insert(ip, line);
         }
     }
-    Ok(all.into_values().flatten().filter(|l| l.expires > now).collect())
+    Ok(if head.is_empty() { head } else { [head].into_iter().chain(last.into_values()).map(|l| l + "\n").collect() })
+}
+
+/// Replaces all entries. Kea must not run.
+pub fn import(dir: &Path, text: &str) -> io::Result<()> {
+    let tmp = dir.join("dhcp4.new");
+    fs::write(&tmp, text)?;
+    // Kea writes to it later.
+    let owner = fs::metadata(dir)?;
+    std::os::unix::fs::chown(&tmp, Some(owner.uid()), Some(owner.gid()))?;
+    fs::rename(tmp, dir.join(FILE))?;
+    for suffix in [".completed", ".2", ".1"] {
+        match fs::remove_file(dir.join(format!("{FILE}{suffix}"))) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// One line: address, hwaddr, client id, lifetime, expiry, subnet, two flags,
@@ -128,6 +160,14 @@ mod tests {
         put("", "10.0.0.1,00:50:56:00:00:01,,0,100,1,0,0,a,0,,0\n10.0.0.3,00:50:56:00:00:03,,60,100,1,0,0,,1,,0\n10.0.0.4,00:50:5");
         assert_eq!(read(d.path(), 50).unwrap(), [lease("10.0.0.2", 2, "b.example.com")], "released, declined, half a line");
         assert_eq!(read(d.path(), 100).unwrap(), [], "expired");
+
+        let copy = tempfile::tempdir().unwrap();
+        assert_eq!(export(copy.path()).unwrap(), "");
+        fs::write(copy.path().join("dhcp4.leases.2"), "old").unwrap();
+        import(copy.path(), &export(d.path()).unwrap()).unwrap();
+        assert_eq!(read(copy.path(), 50).unwrap(), read(d.path(), 50).unwrap());
+        assert_eq!(export(copy.path()).unwrap(), export(d.path()).unwrap());
+        assert_eq!(fs::read_dir(copy.path()).unwrap().count(), 1);
     }
 
     #[test]

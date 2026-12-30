@@ -13,6 +13,7 @@
   import Leases from "./pages/Leases.svelte";
   import List from "./pages/List.svelte";
   import Login from "./pages/Login.svelte";
+  import Pair from "./pages/Pair.svelte";
   import Password from "./pages/Password.svelte";
   import PolicyTest from "./pages/PolicyTest.svelte";
   import Releases from "./pages/Releases.svelte";
@@ -70,16 +71,20 @@
         {#if left > 0 && session.me.rights.edit.length}<button onclick={keep}>Keep it</button>{/if}
       </div>
     {/if}
+    {#if session.status.ha?.changes_belong_to}
+      <div class="banner" role="status">This firewall is on standby. Make changes on {session.status.ha.changes_belong_to}.</div>
+    {/if}
     <header>
       <strong>Phoenix FW</strong>
-      <span class="dim">{session.config.hostname}</span>
+      <span class="dim">{session.status.ha?.hostname ?? session.config.hostname}</span>
+      {#if session.status.ha}<a href="#ha">{session.status.ha.active ? "Active" : "Standby"}</a>{/if}
       <nav aria-label="Main">
         {#each tabs as t (t)}<a href="#{pagesOf(t)[0]![0]}" aria-current={t === tab}>{t}</a>{/each}
       </nav>
       <span class="space"></span>
       {#if session.status.alerts}<a class="alerts" href="#health">{session.status.alerts} {session.status.alerts === 1 ? "alert" : "alerts"}</a>{/if}
       {#if session.me.rights.edit.length}
-        <button class="primary" disabled={session.status.undo_at !== null} onclick={() => (committing = true)}>Commit</button>
+        <button class="primary" disabled={session.status.undo_at !== null || !!session.status.ha?.changes_belong_to} onclick={() => (committing = true)}>Commit</button>
       {/if}
       <span class="dim">{session.me.name}</span>
       {#if !session.me.name.startsWith("ldap:")}<button onclick={() => (changing = "password")}>Password</button>{/if}
@@ -102,6 +107,7 @@
         {:else if page === "admins"}<Admins />
         {:else if page === "audit"}<Audit />
         {:else if page === "dns" || page === "device" || page === "syslog"}<Form {page} />
+        {:else if page === "ha"}<Form {page} /><Pair />
         {:else if page === "ldap"}<Form {page} />{#if session.me.rights.superuser}<Directory />{/if}
         {:else}<List {page} />{/if}
       {/key}
