@@ -5,15 +5,20 @@ use crate::{
     accounts::{self, Account, Accounts, User},
     capture,
     diff::diff,
-    directory, leases,
+    directory,
+    health::{self, Alerts, Reading},
+    leases,
     logs::{self, Filter},
     lookup::{self, Question},
     model::{Config, Protocol},
+    release,
     store::{self, Apply, Store, now},
+    syslog::Forwarder,
     system, totp,
 };
 use axum::{
     Json, Router,
+    body::{Body as HttpBody, Bytes},
     extract::{
         ConnectInfo, DefaultBodyLimit, FromRequestParts, Path, Query, State,
         rejection::{JsonRejection, QueryRejection},
@@ -22,24 +27,37 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{delete, get, post, put},
 };
+use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
+    fs,
+    io::{self, Read},
     net::{Ipv4Addr, SocketAddr},
     path::PathBuf,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
 };
+use tokio::sync::{Semaphore, SemaphorePermit, mpsc};
 
 const COOKIE: &str = "phoenix_session";
 
 pub struct App<A> {
     pub store: Mutex<Store<A>>,
     pub accounts: Mutex<Accounts>,
+    /// Directory of the databases.
+    pub data: PathBuf,
+    pub syslog: Arc<Forwarder>,
+    pub alerts: Mutex<Alerts>,
+}
+
+impl<A> App<A> {
     /// Database of the traffic log.
-    pub logs: PathBuf,
+    pub fn logs(&self) -> PathBuf {
+        self.data.join("logs.db")
+    }
 }
 
 /// A panic in one request must not lock everyone out. Both stores keep their
@@ -137,7 +155,20 @@ fn token(h: &HeaderMap) -> Option<&str> {
     cookies.split("; ").find_map(|c| c.strip_prefix(COOKIE)?.strip_prefix('='))
 }
 
+/// Like [`Admin`], but may still have to set up login codes (second value).
+struct Session(Admin, bool);
+
 impl<A: Apply + Send + 'static> FromRequestParts<Arc<App<A>>> for Admin {
+    type Rejection = ApiError;
+    async fn from_request_parts(p: &mut Parts, app: &Arc<App<A>>) -> Result<Self, ApiError> {
+        match Session::from_request_parts(p, app).await? {
+            Session(admin, false) => Ok(admin),
+            _ => Err(ApiError(StatusCode::FORBIDDEN, json!({"error": "set up login codes first", "codes_required": true}))),
+        }
+    }
+}
+
+impl<A: Apply + Send + 'static> FromRequestParts<Arc<App<A>>> for Session {
     type Rejection = ApiError;
     async fn from_request_parts(p: &mut Parts, app: &Arc<App<A>>) -> Result<Self, ApiError> {
         let denied = || ApiError::new(StatusCode::UNAUTHORIZED, "not logged in");
@@ -147,12 +178,12 @@ impl<A: Apply + Send + 'static> FromRequestParts<Arc<App<A>>> for Admin {
         let source = p.extensions.get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip().to_string()).unwrap_or_default();
         blocking(app, move |app| {
             let config = lock(&app.store).running()?;
-            let account = {
-                let mut a = lock(&app.accounts);
-                if is_api { a.token(&token)? } else { a.session(&token, now(), &config)? }.ok_or_else(denied)?
-            };
+            let mut a = lock(&app.accounts);
+            let account = if is_api { a.token(&token)? } else { a.session(&token, now(), &config)? }.ok_or_else(denied)?;
+            let missing = config.require_codes && !is_api && !a.has_mfa(&account.name)?;
+            drop(a);
             let rights = access::rights(&account.role, &config);
-            Ok(Admin { account, rights, source, token })
+            Ok(Session(Admin { account, rights, source, token }, missing))
         })
         .await
     }
@@ -209,6 +240,8 @@ pub fn router<A: Apply + Send + 'static>(app: Arc<App<A>>) -> Router {
         .route("/me/mfa", post(new_mfa::<A>).put(confirm_mfa::<A>).delete(stop_mfa::<A>))
         .route("/me/password", put(own_password::<A>))
         .route("/status", get(status::<A>))
+        .route("/health", get(health::<A>))
+        .route("/metrics", get(metrics::<A>))
         .route("/interfaces", get(interfaces::<A>))
         .route("/candidate", get(candidate::<A>).put(edit::<A>).delete(discard::<A>))
         .route("/candidate/diff", get(candidate_diff::<A>))
@@ -232,6 +265,9 @@ pub fn router<A: Apply + Send + 'static>(app: Arc<App<A>>) -> Router {
         .route("/tokens", get(tokens::<A>))
         .route("/tokens/{name}", delete(delete_token::<A>).put(set_token::<A>))
         .route("/audit", get(audit_log::<A>))
+        .route("/releases", get(releases::<A>).post(install_release::<A>))
+        .route("/releases/{n}/choose", post(choose_release::<A>))
+        .route("/restart", post(restart::<A>))
         .fallback(|| async { ApiError::new(StatusCode::NOT_FOUND, "no such API call") })
         .layer(DefaultBodyLimit::max(16 << 20))
         .layer(axum::middleware::map_response(|mut r: Response| async {
@@ -317,7 +353,7 @@ async fn login<A: Apply + Send + 'static>(State(app): Ctx<A>, ConnectInfo(from):
     .await
 }
 
-async fn logout<A: Apply + Send + 'static>(State(app): Ctx<A>, admin: Admin) -> Reply {
+async fn logout<A: Apply + Send + 'static>(State(app): Ctx<A>, Session(admin, _): Session) -> Reply {
     blocking(&app, move |app| {
         admin.audit(app, "logout", "")?;
         lock(&app.accounts).logout(&admin.token);
@@ -327,15 +363,15 @@ async fn logout<A: Apply + Send + 'static>(State(app): Ctx<A>, admin: Admin) -> 
     .await
 }
 
-async fn me<A: Apply + Send + 'static>(State(app): Ctx<A>, admin: Admin) -> Reply {
+async fn me<A: Apply + Send + 'static>(State(app): Ctx<A>, Session(admin, missing): Session) -> Reply {
     blocking(&app, move |app| {
         let mfa = lock(&app.accounts).has_mfa(&admin.account.name)?;
-        ok(json!({"name": admin.account.name, "role": admin.account.role, "rights": admin.rights, "mfa": mfa}))
+        ok(json!({"name": admin.account.name, "role": admin.account.role, "rights": admin.rights, "mfa": mfa, "codes_required": missing}))
     })
     .await
 }
 
-async fn new_mfa<A: Apply + Send + 'static>(State(app): Ctx<A>, admin: Admin) -> Reply {
+async fn new_mfa<A: Apply + Send + 'static>(State(app): Ctx<A>, Session(admin, _): Session) -> Reply {
     blocking(&app, move |app| {
         let host = lock(&app.store).running()?.hostname.to_string();
         let secret = lock(&app.accounts).new_mfa(&admin.token)?;
@@ -352,7 +388,7 @@ struct Code {
     code: String,
 }
 
-async fn confirm_mfa<A: Apply + Send + 'static>(State(app): Ctx<A>, admin: Admin, body: Body<Code>) -> Reply {
+async fn confirm_mfa<A: Apply + Send + 'static>(State(app): Ctx<A>, Session(admin, _): Session, body: Body<Code>) -> Reply {
     let Json(c) = body?;
     blocking(&app, move |app| {
         admin.audit(app, "turn on codes", "")?;
@@ -364,6 +400,9 @@ async fn confirm_mfa<A: Apply + Send + 'static>(State(app): Ctx<A>, admin: Admin
 async fn stop_mfa<A: Apply + Send + 'static>(State(app): Ctx<A>, admin: Admin, body: Body<Code>) -> Reply {
     let Json(c) = body?;
     blocking(&app, move |app| {
+        if lock(&app.store).running()?.require_codes {
+            return Err(ApiError::new(StatusCode::BAD_REQUEST, "login codes are required here"));
+        }
         admin.audit(app, "turn off codes", "")?;
         ok(lock(&app.accounts).stop_mfa(&admin.account.name, &c.code, now()).map_err(|e| match e {
             // The session itself is fine.
@@ -439,7 +478,31 @@ async fn test_ldap<A: Apply + Send + 'static>(State(app): Ctx<A>, admin: Admin, 
 async fn status<A: Apply + Send + 'static>(State(app): Ctx<A>, _: Admin) -> Reply {
     blocking(&app, |app| {
         let s = lock(&app.store).state();
-        ok(json!({"running": s.running, "undo_at": s.pending.map(|p| p.until), "now": now()}))
+        let alerts = lock(&app.alerts).active().len();
+        ok(json!({"running": s.running, "undo_at": s.pending.map(|p| p.until), "now": now(), "alerts": alerts, "release": release::running()}))
+    })
+    .await
+}
+
+async fn health<A: Apply + Send + 'static>(State(app): Ctx<A>, _: Admin) -> Reply {
+    blocking(&app, |app| {
+        let config = lock(&app.store).running()?;
+        let alerts = lock(&app.alerts).active();
+        ok(json!({"alerts": alerts, "syslog": app.syslog.status(), "reading": Reading::take(&config, &app.data)}))
+    })
+    .await
+}
+
+/// For Prometheus, with an API token.
+async fn metrics<A: Apply + Send + 'static>(State(app): Ctx<A>, _: Admin) -> Reply {
+    blocking(&app, |app| {
+        let store = lock(&app.store);
+        let (config, version) = (store.running()?, store.state().running);
+        drop(store);
+        let alerts = lock(&app.alerts).active().len();
+        let hits = system::hits().unwrap_or_default();
+        let text = health::metrics(&config, version, &Reading::take(&config, &app.data), alerts, &hits, &app.syslog.status());
+        Ok(([(header::CONTENT_TYPE, HeaderValue::from_static("text/plain; version=0.0.4"))], text).into_response())
     })
     .await
 }
@@ -450,7 +513,7 @@ async fn interfaces<A: Apply + Send + 'static>(State(app): Ctx<A>, _: Admin) -> 
 
 async fn traffic<A: Apply + Send + 'static>(State(app): Ctx<A>, _: Admin, filter: Result<Query<Filter>, QueryRejection>) -> Reply {
     let Query(f) = filter?;
-    blocking(&app, move |app| ok(logs::search(&app.logs, &f).map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?)).await
+    blocking(&app, move |app| ok(logs::search(&app.logs(), &f).map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?)).await
 }
 
 #[derive(Deserialize)]
@@ -641,6 +704,103 @@ async fn load<A: Apply + Send + 'static>(State(app): Ctx<A>, admin: Admin, Path(
     .await
 }
 
+async fn releases<A: Apply + Send + 'static>(State(app): Ctx<A>, _: Admin) -> Reply {
+    blocking(&app, |_| ok(release::list())).await
+}
+
+/// One change of the installed releases at a time.
+static RELEASES: Semaphore = Semaphore::const_new(1);
+
+fn change_releases() -> Result<SemaphorePermit<'static>, ApiError> {
+    RELEASES.try_acquire().map_err(|_| ApiError::new(StatusCode::CONFLICT, "another release is being installed"))
+}
+
+/// Parts of an upload, read outside the async threads.
+struct Upload {
+    from: mpsc::Receiver<io::Result<Bytes>>,
+    part: Bytes,
+}
+
+impl Read for Upload {
+    fn read(&mut self, to: &mut [u8]) -> io::Result<usize> {
+        while self.part.is_empty() {
+            match self.from.blocking_recv() {
+                Some(part) => self.part = part?,
+                None => return Ok(0),
+            }
+        }
+        let n = to.len().min(self.part.len());
+        to[..n].copy_from_slice(&self.part.split_to(n));
+        Ok(n)
+    }
+}
+
+/// The body is the upgrade file.
+async fn install_release<A: Apply + Send + 'static>(State(app): Ctx<A>, admin: Admin, body: HttpBody) -> Reply {
+    admin.superuser()?;
+    let permit = change_releases()?;
+    let bad = |e: String| ApiError::new(StatusCode::BAD_REQUEST, e);
+    let file = app.data.join("upgrade.part");
+    let (to, from) = mpsc::channel(4);
+    let target = file.clone();
+    let received = tokio::task::spawn_blocking(move || {
+        let keys = std::env::var("PHOENIX_UPGRADE_KEYS").ok().and_then(|p| fs::read_to_string(p).ok()).unwrap_or_default();
+        release::receive(Upload { from, part: Bytes::new() }, &keys, &target)
+    });
+    let (mut stream, mut size) = (body.into_data_stream(), 0);
+    while let Some(part) = stream.next().await {
+        size += part.as_ref().map_or(0, |p| p.len() as u64);
+        let stop = part.is_err() || size > release::MAX_BYTES;
+        // Also reads to the end after a refusal, because browsers only show
+        // the answer then.
+        let _ = to.send(part.map_err(io::Error::other)).await;
+        if stop {
+            break;
+        }
+    }
+    drop(to);
+    let received = received.await.map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    blocking(&app, move |app| {
+        let _permit = permit;
+        let result = received.and_then(|m| {
+            let text = format!("version {}", m.version);
+            lock(&app.accounts).audit(&admin.account.name, &admin.source, "install release", &text).map_err(|e| e.to_string())?;
+            release::install(&m, &file, &app.data).map(|()| m.version)
+        });
+        let _ = fs::remove_file(&file);
+        match result {
+            Ok(version) => ok(json!({"version": version})),
+            Err(e) => {
+                admin.audit(app, "install release failed", &e)?;
+                Err(bad(e))
+            }
+        }
+    })
+    .await
+}
+
+async fn choose_release<A: Apply + Send + 'static>(State(app): Ctx<A>, admin: Admin, Path(n): Path<u32>) -> Reply {
+    admin.superuser()?;
+    let permit = change_releases()?;
+    blocking(&app, move |app| {
+        let _permit = permit;
+        admin.audit(app, "choose release", &n.to_string())?;
+        ok(release::choose(n, &app.data).map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?)
+    })
+    .await
+}
+
+/// Restarts the whole machine.
+async fn restart<A: Apply + Send + 'static>(State(app): Ctx<A>, admin: Admin) -> Reply {
+    admin.superuser()?;
+    let _permit = change_releases()?;
+    blocking(&app, move |app| {
+        admin.audit(app, "restart", "")?;
+        ok(system::restart().map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?)
+    })
+    .await
+}
+
 async fn admins<A: Apply + Send + 'static>(State(app): Ctx<A>, admin: Admin) -> Reply {
     admin.superuser()?;
     blocking(&app, |app| ok(lock(&app.accounts).list()?)).await
@@ -820,14 +980,29 @@ mod tests {
         }
     }
 
+    fn from_base32(s: &str) -> Vec<u8> {
+        let bits: Vec<u8> = s
+            .bytes()
+            .map(|c| if c < b'A' { c - b'2' + 26 } else { c - b'A' })
+            .flat_map(|v| (0..5).rev().map(move |i| v >> i & 1))
+            .collect();
+        bits.as_chunks::<8>().0.iter().map(|c| c.iter().fold(0, |n, b| n << 1 | b)).collect()
+    }
+
     #[tokio::test]
     async fn roles_and_commits() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path(), Fake, Config::empty("phoenix".parse().unwrap())).unwrap();
-        let mut a = Accounts::open(&dir.path().join("state.db")).unwrap();
+        let mut a = Accounts::open(&dir.path().join("state.db"), Arc::default()).unwrap();
         a.set("root", "superuser", Some(PW)).unwrap();
         a.set("view", "readonly", Some(PW)).unwrap();
-        let app = router(Arc::new(App { store: store.into(), accounts: a.into(), logs: dir.path().join("none.db") }));
+        let app = router(Arc::new(App {
+            store: store.into(),
+            accounts: a.into(),
+            data: dir.path().into(),
+            syslog: Arc::default(),
+            alerts: Mutex::default(),
+        }));
 
         let nobody = Client { app: app.clone(), cookie: format!("{COOKIE}=guess") };
         for p in [
@@ -842,6 +1017,9 @@ mod tests {
             "interfaces",
             "traffic",
             "hits",
+            "health",
+            "metrics",
+            "releases",
             "leases",
             "policy-test",
             "capture",
@@ -964,6 +1142,18 @@ mod tests {
         assert!(setup["url"].as_str().unwrap().contains(":root?secret=") && setup["qr"]["size"].as_i64().unwrap() > 20);
         root.expect(400, "PUT", "me/mfa", json!({"code": "nonsense"})).await;
         assert_eq!(root.expect(200, "GET", "me", Value::Null).await["mfa"], false);
+
+        // Codes for everyone: people without one can only set it up.
+        let token = root.expect(200, "PUT", "tokens/ci", json!({"role": "readonly"})).await["token"].as_str().unwrap().to_string();
+        root.put(200, |c| c["require_codes"] = json!(true)).await;
+        root.expect(200, "POST", "commit", json!({})).await;
+        assert_eq!(root.expect(403, "GET", "status", Value::Null).await["codes_required"], true);
+        assert_eq!(root.expect(200, "GET", "me", Value::Null).await["codes_required"], true);
+        Client { app: app.clone(), cookie: format!("Bearer {token}") }.expect(200, "GET", "status", Value::Null).await;
+        let key = root.expect(200, "POST", "me/mfa", json!({})).await["secret"].as_str().unwrap().to_string();
+        root.expect(200, "PUT", "me/mfa", json!({"code": totp::code(&from_base32(&key), now() / totp::STEP_SECONDS)})).await;
+        root.expect(200, "GET", "status", Value::Null).await;
+        root.expect(400, "DELETE", "me/mfa", json!({"code": "000000"})).await;
 
         let log = root.expect(200, "GET", "audit", Value::Null).await.to_string();
         assert!(log.contains("commit failed") && !log.contains(PW) && !log.contains("very secret"), "{log}");

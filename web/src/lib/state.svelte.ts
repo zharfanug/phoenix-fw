@@ -8,12 +8,16 @@ export interface Me {
   role: string;
   /** Logs in with a code of an authenticator app. */
   mfa: boolean;
+  /** Must set up codes before anything else. */
+  codes_required: boolean;
   rights: { superuser: boolean; edit: Area[] };
 }
 export interface Status {
   running: number;
   undo_at: number | null;
   now: number;
+  /** Number of active alerts. */
+  alerts: number;
 }
 export interface Adapter {
   name: string;
@@ -26,7 +30,7 @@ export interface Adapter {
 class Session {
   me = $state<Me | null>(null);
   config = $state.raw<Config>({});
-  status = $state<Status>({ running: 0, undo_at: null, now: 0 });
+  status = $state<Status>({ running: 0, undo_at: null, now: 0, alerts: 0 });
   adapters = $state<Adapter[]>([]);
   /** Difference between the firewall's clock and ours, in seconds. */
   skew = 0;
@@ -34,7 +38,7 @@ class Session {
 
   async start() {
     this.me = (await call<Me>("GET", "me")).data;
-    await this.reload();
+    if (!this.me.codes_required) await this.reload();
   }
 
   async reload() {

@@ -12,6 +12,8 @@ Status: early development, not ready for production.
 - Every version is kept and can be loaded, downloaded and restored
 - Traffic log with search, session count per rule, policy test, packet capture
 - Administrators from LDAP (FreeIPA, Active Directory) by group, login codes (TOTP)
+- Alerts, syslog forwarding (UDP, TCP, TLS), metrics for Prometheus
+- Signed upgrades. A release that does not start is replaced by the old one
 - Web interface and REST API, administrators with roles, API tokens, audit log
 
 ## Build
@@ -32,8 +34,28 @@ during deployment.
       --scsi0 local-lvm:0,import-from=/path/phoenix-fw.qcow2,discard=on \
       --boot order=scsi0 --net0 virtio,bridge=vmbr0
 
-The first adapter is for management and uses DHCP. The console shows the address
-and the first password.
+The first adapter is for management. Without more settings it uses DHCP, and the
+console shows the address and the first password. To choose them yourself, add a
+cloud-init drive before the first start:
+
+    qm set 100 --ide2 local-lvm:cloudinit --cipassword 'a long password' \
+      --ipconfig0 ip=192.0.2.10/24,gw=192.0.2.1 --sshkeys ~/.ssh/id_ed25519.pub
+
+The VM name becomes the host name, and the user is always `admin`.
+
+## Upgrade
+Under Device > Releases, install an `.upgrade` file and restart. Only files signed
+with a key in `nix/upgrade-keys` are accepted. To sign your own builds, make a key,
+put its public half in that file, and build your images with it:
+
+    openssl genpkey -algorithm ed25519 -out key.pem
+    openssl pkey -in key.pem -pubout -outform DER | tail -c 32 | od -An -v -tx1 | tr -d ' \n'
+    nix/run.sh upgrade key.pem    # result/phoenix-fw.upgrade
+
+## Monitoring
+`https://<firewall>/api/v1/metrics` serves Prometheus. Create an API token with the
+role `readonly` and use it as bearer token. Syslog servers are set under Device >
+Syslog; messages follow RFC 5424 with JSON as text.
 
 ## Locked out?
 Log in on the console as `admin` and run `sudo phoenixd reset-admin`. It prints a
@@ -42,7 +64,7 @@ new password for the web interface and turns the login codes of `admin` off.
 ## Test
     tests/run.sh        # unit tests, packets through real rules, a real LDAP server
     nix/run.sh check    # virtual networks: a gateway, and directory logins
-    nix/run.sh boot     # the disk image: boot, login, resize
+    nix/run.sh boot     # the disk image: boot, login, resize, upgrades
 
 ## License
 [GNU AGPL-3.0](LICENSE)

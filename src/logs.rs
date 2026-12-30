@@ -3,7 +3,12 @@
 //! The kernel reports a session when its first packet meets a rule (NFLOG) and
 //! when it ends (conntrack). Both carry the conntrack id, which joins them.
 
-use crate::{model::*, nft::LOG_GROUP, store::now};
+use crate::{
+    model::*,
+    nft::LOG_GROUP,
+    store::now,
+    syslog::{Forwarder, Severity},
+};
 use netlink_sys::{Socket, SocketAddr, protocols::NETLINK_NETFILTER};
 use rusqlite::{Connection, OpenFlags, params, params_from_iter, types::Value as Sql};
 use serde::{Deserialize, Serialize};
@@ -12,7 +17,10 @@ use std::{
     fs, io,
     net::Ipv4Addr,
     path::Path,
-    sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel},
+    sync::{
+        Arc,
+        mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel},
+    },
     thread,
     time::Duration,
 };
@@ -278,8 +286,10 @@ fn translated(f: &Flow) -> [Option<u32>; 4] {
     [a, b, c, d]
 }
 
-fn write(db: &mut Connection, events: &[Event], names: &Names, nics: &HashMap<u32, String>) -> rusqlite::Result<()> {
+/// Returns the ids of the sessions that are now over.
+fn write(db: &mut Connection, events: &[Event], names: &Names, nics: &HashMap<u32, String>) -> rusqlite::Result<Vec<u64>> {
     let time = now();
+    let mut over = Vec::new();
     let t = db.transaction()?;
     {
         let mut start = t.prepare_cached(
@@ -288,7 +298,7 @@ fn write(db: &mut Connection, events: &[Event], names: &Names, nics: &HashMap<u3
         )?;
         let mut end = t.prepare_cached(
             "UPDATE session SET ct = 0, end = ?2, sent = ?3, received = ?4, nat_src = ?5, nat_sport = ?6, nat_dst = ?7, nat_dport = ?8
-             WHERE ct = ?1 AND src = ?9 AND sport = ?10",
+             WHERE ct = ?1 AND src = ?9 AND sport = ?10 RETURNING id",
         )?;
         for e in events {
             match e {
@@ -317,16 +327,22 @@ fn write(db: &mut Connection, events: &[Event], names: &Names, nics: &HashMap<u3
                         c,
                         d
                     ])?;
+                    if !open {
+                        over.push(t.last_insert_rowid().unsigned_abs());
+                    }
                 }
                 Event::End(f) if f.id != 0 => {
                     let [a, b, c, d] = translated(f);
-                    end.execute(params![f.id, time, f.sent, f.received, a, b, c, d, f.orig.src, f.orig.sport])?;
+                    let values = params![f.id, time, f.sent, f.received, a, b, c, d, f.orig.src, f.orig.sport];
+                    let ids = end.query_map(values, |r| r.get(0))?;
+                    over.extend(ids.collect::<rusqlite::Result<Vec<u64>>>()?);
                 }
                 Event::End(_) => {}
             }
         }
     }
-    t.commit()
+    t.commit()?;
+    Ok(over)
 }
 
 /// Deletes the oldest twentieth when the database is too large. The file keeps
@@ -340,17 +356,17 @@ fn prune(db: &Connection, max: u64) -> rusqlite::Result<()> {
 }
 
 /// Collects sessions in the background. `names` returns new names after a commit.
-pub fn collect(path: &Path, names: impl FnMut() -> Option<Names> + Send + 'static) -> rusqlite::Result<()> {
+pub fn collect(path: &Path, syslog: Arc<Forwarder>, names: impl FnMut() -> Option<Names> + Send + 'static) -> rusqlite::Result<()> {
     let db = open(path)?;
     let (tx, rx) = sync_channel(100_000);
     let ends = tx.clone();
     thread::spawn(move || read_events("session starts", session_starts, &tx));
     thread::spawn(move || read_events("session ends", session_ends, &ends));
-    thread::spawn(move || write_events(db, &rx, names));
+    thread::spawn(move || write_events(db, &rx, &syslog, names));
     Ok(())
 }
 
-fn write_events(mut db: Connection, from: &Receiver<Event>, mut new_names: impl FnMut() -> Option<Names>) {
+fn write_events(mut db: Connection, from: &Receiver<Event>, syslog: &Forwarder, mut new_names: impl FnMut() -> Option<Names>) {
     let mut names = Names::default();
     loop {
         let first = match from.recv_timeout(Duration::from_secs(1)) {
@@ -362,8 +378,22 @@ fn write_events(mut db: Connection, from: &Receiver<Event>, mut new_names: impl 
         thread::sleep(Duration::from_millis(300));
         let batch: Vec<_> = std::iter::once(first).chain(from.try_iter().take(50_000)).collect();
         names = new_names().unwrap_or(names);
-        if let Err(e) = write(&mut db, &batch, &names, &interfaces()).and_then(|()| prune(&db, MAX_BYTES)) {
-            eprintln!("traffic log: {} events were not saved: {e}", batch.len());
+        match write(&mut db, &batch, &names, &interfaces()) {
+            Ok(over) if syslog.wants_traffic() => forward(&db, &over, syslog),
+            Ok(_) => {}
+            Err(e) => eprintln!("traffic log: {} events were not saved: {e}", batch.len()),
+        }
+        if let Err(e) = prune(&db, MAX_BYTES) {
+            eprintln!("traffic log: old sessions were not deleted: {e}");
+        }
+    }
+}
+
+fn forward(db: &Connection, ids: &[u64], syslog: &Forwarder) {
+    for id in ids {
+        match db.prepare_cached(&format!("{SELECT} WHERE id = ?1")).and_then(|mut q| q.query_one([id], session)) {
+            Ok(s) => syslog.send("traffic", Severity::Info, &s),
+            Err(e) => eprintln!("traffic log: a session was not sent to syslog: {e}"),
         }
     }
 }
@@ -455,43 +485,44 @@ fn condition(f: &Filter) -> Result<(String, Vec<Sql>), String> {
     Ok((sql.join(" AND "), values))
 }
 
+const SELECT: &str = "SELECT id, start, end, ct <> 0, action, rule, from_zone, to_zone, proto, src, sport, dst, dport,
+    nat_src, nat_sport, nat_dst, nat_dport, sent, received FROM session";
+
+/// Reads one row of [`SELECT`].
+fn session(r: &rusqlite::Row) -> rusqlite::Result<Session> {
+    let ip = |n| Ok::<_, rusqlite::Error>(r.get::<_, Option<u32>>(n)?.map(Ipv4Addr::from));
+    let proto: u8 = r.get(8)?;
+    Ok(Session {
+        id: r.get(0)?,
+        start: r.get(1)?,
+        end: r.get(2)?,
+        open: r.get(3)?,
+        action: r.get(4)?,
+        rule: r.get(5)?,
+        from: r.get(6)?,
+        to: r.get(7)?,
+        protocol: PROTOCOLS.iter().find(|(k, _)| *k == proto).map_or(proto.to_string(), |(_, n)| n.to_string()),
+        source: r.get::<_, u32>(9)?.into(),
+        source_port: r.get(10)?,
+        destination: r.get::<_, u32>(11)?.into(),
+        destination_port: r.get(12)?,
+        nat_source: ip(13)?,
+        nat_source_port: r.get(14)?,
+        nat_destination: ip(15)?,
+        nat_destination_port: r.get(16)?,
+        sent: r.get(17)?,
+        received: r.get(18)?,
+    })
+}
+
 /// The newest sessions first.
 pub fn search(path: &Path, f: &Filter) -> Result<Vec<Session>, String> {
     let (condition, values) = condition(f)?;
     let read = || {
         let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
         db.busy_timeout(Duration::from_secs(5))?;
-        let mut q = db.prepare(&format!(
-            "SELECT id, start, end, ct <> 0, action, rule, from_zone, to_zone, proto, src, sport, dst, dport,
-                    nat_src, nat_sport, nat_dst, nat_dport, sent, received
-             FROM session WHERE {condition} ORDER BY id DESC LIMIT {}",
-            f.limit.unwrap_or(100).min(1000)
-        ))?;
-        let rows = q.query_map(params_from_iter(values), |r| {
-            let ip = |n| Ok::<_, rusqlite::Error>(r.get::<_, Option<u32>>(n)?.map(Ipv4Addr::from));
-            let proto: u8 = r.get(8)?;
-            Ok(Session {
-                id: r.get(0)?,
-                start: r.get(1)?,
-                end: r.get(2)?,
-                open: r.get(3)?,
-                action: r.get(4)?,
-                rule: r.get(5)?,
-                from: r.get(6)?,
-                to: r.get(7)?,
-                protocol: PROTOCOLS.iter().find(|(k, _)| *k == proto).map_or(proto.to_string(), |(_, n)| n.to_string()),
-                source: r.get::<_, u32>(9)?.into(),
-                source_port: r.get(10)?,
-                destination: r.get::<_, u32>(11)?.into(),
-                destination_port: r.get(12)?,
-                nat_source: ip(13)?,
-                nat_source_port: r.get(14)?,
-                nat_destination: ip(15)?,
-                nat_destination_port: r.get(16)?,
-                sent: r.get(17)?,
-                received: r.get(18)?,
-            })
-        })?;
+        let mut q = db.prepare(&format!("{SELECT} WHERE {condition} ORDER BY id DESC LIMIT {}", f.limit.unwrap_or(100).min(1000)))?;
+        let rows = q.query_map(params_from_iter(values), session)?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
     };
     read().map_err(|e| format!("traffic log: {e}"))
@@ -525,8 +556,8 @@ mod tests {
         let mut db = open(&path).unwrap();
         let names = Names { rules: [("r1".into(), "Web".into())].into(), ..Names::default() };
         let events = [start("allow:r1", 7, "10.0.0.5"), start("deny:default", 8, "10.0.9.9"), start("allow:gone", 9, "10.1.0.1")];
-        write(&mut db, &events, &names, &HashMap::new()).unwrap();
-        write(&mut db, &[end(&events[0]), end(&events[1])], &names, &HashMap::new()).unwrap();
+        assert_eq!(write(&mut db, &events, &names, &HashMap::new()).unwrap(), [2], "a blocked session is over at once");
+        assert_eq!(write(&mut db, &[end(&events[0]), end(&events[1])], &names, &HashMap::new()).unwrap(), [1]);
 
         let find = |f: Filter| search(&path, &f).unwrap().into_iter().map(|s| s.rule).collect::<Vec<_>>();
         let some = |s: &str| Some(s.to_string());

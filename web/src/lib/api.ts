@@ -15,6 +15,8 @@ export async function call<T = unknown>(method: string, path: string, body?: unk
   if (tag) headers["If-Match"] = tag;
   const r = await fetch("/api/v1/" + path, { method, headers, body: body === undefined ? null : JSON.stringify(body) });
   const data = await r.json().catch(() => ({}));
+  // They became required while this page was open.
+  if (r.status === 403 && data.codes_required) location.reload();
   if (!r.ok) throw new ApiError(r.status, data);
   return { data, etag: r.headers.get("ETag") ?? "" };
 }

@@ -167,6 +167,7 @@ export const sections: Record<string, Section> = {
     fields: [
       { key: "hostname", label: "Host name", type: "text", required: true },
       { key: "ntp", label: "Time servers", type: "lines", hint: "One per line." },
+      { key: "require_codes", label: "Require login codes", type: "flag", hint: "Whoever has none must set them up at the next login. API tokens need none. Only a superuser can change this." },
     ],
   },
   roles: {
@@ -203,6 +204,18 @@ export const sections: Record<string, Section> = {
       { key: "role", label: "Role", type: "pick", options: () => [["superuser", "superuser"], ["readonly", "readonly"], ...named("roles")()] },
     ],
   },
+  syslog: {
+    tab: "Device",
+    title: "Syslog",
+    area: "device",
+    superuser: true,
+    fields: [
+      { key: "servers", label: "Servers", type: "lines", hint: "One per line: log.example.com or 10.0.0.5:1514. Each gets everything. The usual port is 514, or 6514 with TLS." },
+      { key: "transport", label: "Transport", type: "pick", options: () => [["tcp", "TCP"], ["tls", "TLS"], ["udp", "UDP"]] },
+      { key: "ca", label: "CA certificate", type: "block", hint: "PEM text, only for TLS. Empty: public certificate authorities." },
+      { key: "traffic", label: "Traffic log", type: "flag", hint: "Also send every logged session when it ends. The audit log and alerts are always sent." },
+    ],
+  },
 };
 
 export const tabs = ["Monitor", "Policies", "Objects", "Network", "Device"];
@@ -210,9 +223,11 @@ export const tabs = ["Monitor", "Policies", "Objects", "Network", "Device"];
 export const otherPages: Record<string, { tab: string; title: string; superuser?: boolean }> = {
   traffic: { tab: "Monitor", title: "Traffic" },
   leases: { tab: "Monitor", title: "DHCP leases" },
+  health: { tab: "Monitor", title: "System" },
   capture: { tab: "Monitor", title: "Packet capture", superuser: true },
   test: { tab: "Policies", title: "Policy test" },
   versions: { tab: "Device", title: "Versions" },
+  releases: { tab: "Device", title: "Releases" },
   admins: { tab: "Device", title: "Administrators", superuser: true },
   audit: { tab: "Device", title: "Audit log", superuser: true },
 };

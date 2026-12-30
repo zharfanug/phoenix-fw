@@ -20,11 +20,16 @@ pub struct Config {
     pub ntp: Vec<Domain>,
     #[serde(default)]
     pub roles: Vec<Role>,
+    /// Everyone needs login codes. Who has none can only set them up.
+    #[serde(default)]
+    pub require_codes: bool,
     #[serde(default)]
     pub ldap: Ldap,
     /// The first line with a group of the user decides the role.
     #[serde(default)]
     pub ldap_groups: Vec<LdapGroup>,
+    #[serde(default)]
+    pub syslog: Syslog,
     #[serde(default)]
     pub zones: Vec<Zone>,
     #[serde(default)]
@@ -55,8 +60,10 @@ impl Config {
             hostname,
             ntp: vec![],
             roles: vec![],
+            require_codes: false,
             ldap: Ldap::default(),
             ldap_groups: vec![],
+            syslog: Syslog::default(),
             zones: vec![],
             interfaces: vec![],
             routes: vec![],
@@ -120,6 +127,28 @@ pub enum LdapTls {
 pub struct LdapGroup {
     pub group: Dn,
     pub role: Id,
+}
+
+/// Servers that get a copy of the audit log and the alerts. Each gets everything.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Syslog {
+    pub servers: Vec<HostPort>,
+    pub transport: SyslogTransport,
+    /// Certificates in PEM form that sign the servers. Empty: public ones.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub ca: String,
+    /// Also send every logged session when it ends.
+    pub traffic: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SyslogTransport {
+    Udp,
+    #[default]
+    Tcp,
+    Tls,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

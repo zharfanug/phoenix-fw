@@ -1,14 +1,21 @@
 //! Local administrators and the audit log, in `state.db`.
 
-use crate::{directory, model::Config, store::now, totp};
+use crate::{
+    directory,
+    model::Config,
+    store::now,
+    syslog::{Forwarder, Severity},
+    totp,
+};
 use argon2::{
     Argon2,
     password_hash::{PasswordHasher, PasswordVerifier, phc::PasswordHash},
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
+use sha_crypt::ShaCrypt;
 use sha2::{Digest, Sha256};
-use std::{collections::HashMap, path::Path};
+use std::{collections::HashMap, path::Path, sync::Arc};
 
 const IDLE_SECONDS: u64 = 30 * 60;
 /// The directory is asked again after this time, so people who left there
@@ -104,6 +111,8 @@ pub struct Accounts {
     sessions: HashMap<[u8; 32], Session>,
     /// Failed logins by client address, and failed codes by account, with the time they are forgotten.
     fails: HashMap<String, (u32, u64)>,
+    /// Gets a copy of the audit log.
+    syslog: Arc<Forwarder>,
 }
 
 /// Random text with 160 bits, for tokens and first passwords.
@@ -119,7 +128,15 @@ fn hash(password: &str) -> Result<String> {
     Ok(h.to_string())
 }
 
+/// Whether this is a password in the form of `/etc/shadow` that we can check.
+pub fn is_crypt(hash: &str) -> bool {
+    ["$5$", "$6$"].iter().any(|p| hash.starts_with(p))
+}
+
 fn matches(password: &str, hash: &str) -> bool {
+    if is_crypt(hash) {
+        return ShaCrypt::default().verify_password(password.as_bytes(), hash).is_ok();
+    }
     PasswordHash::new(hash).is_ok_and(|h| Argon2::default().verify_password(password.as_bytes(), &h).is_ok())
 }
 
@@ -139,7 +156,7 @@ pub fn check_name(name: &str) -> Result<()> {
 }
 
 impl Accounts {
-    pub fn open(path: &Path) -> Result<Self> {
+    pub fn open(path: &Path, syslog: Arc<Forwarder>) -> Result<Self> {
         let db = Connection::open(path)?;
         db.execute_batch(
             "PRAGMA journal_mode = WAL;
@@ -152,7 +169,7 @@ impl Accounts {
                  id INTEGER PRIMARY KEY, time INTEGER NOT NULL, user TEXT NOT NULL,
                  source TEXT NOT NULL, action TEXT NOT NULL, detail TEXT NOT NULL) STRICT;",
         )?;
-        Ok(Accounts { db, sessions: HashMap::new(), fails: HashMap::new() })
+        Ok(Accounts { db, sessions: HashMap::new(), fails: HashMap::new(), syslog })
     }
 
     pub fn list(&self) -> Result<Vec<Account>> {
@@ -227,6 +244,14 @@ impl Accounts {
         Ok(())
     }
 
+    /// Creates an administrator whose password we only know as [`is_crypt`].
+    /// The first login replaces it with our own, stronger kind.
+    pub fn set_hashed(&mut self, name: &str, role: &str, crypt: &str) -> Result<()> {
+        check_name(name)?;
+        self.db.execute("INSERT OR REPLACE INTO admin VALUES (?1, ?2, ?3)", [name, role, crypt])?;
+        Ok(())
+    }
+
     pub fn delete(&mut self, name: &str) -> Result<()> {
         self.guard_last_superuser(name)?;
         if self.db.execute("DELETE FROM admin WHERE name = ?1", [name])? == 0 {
@@ -263,7 +288,13 @@ impl Accounts {
     /// names as for known ones, so names cannot be guessed by timing.
     pub fn check_password(&self, name: &str, password: &str) -> Result<()> {
         let ok = match self.get(name)? {
-            Some((_, h)) => matches(password, &h),
+            Some((_, h)) => {
+                let ok = matches(password, &h);
+                if ok && is_crypt(&h) {
+                    self.db.execute("UPDATE admin SET hash = ?2 WHERE name = ?1", [name, &hash(password)?])?;
+                }
+                ok
+            }
             None => {
                 hash(password)?;
                 false
@@ -398,7 +429,18 @@ impl Accounts {
     /// so nothing happens without a trace.
     pub fn audit(&mut self, user: &str, source: &str, action: &str, detail: &str) -> Result<()> {
         let sql = "INSERT INTO audit (time, user, source, action, detail) VALUES (?1, ?2, ?3, ?4, ?5)";
-        self.db.execute(sql, params![now(), user, source, action, detail])?;
+        let e = AuditEntry { time: now(), user: user.into(), source: source.into(), action: action.into(), detail: detail.into() };
+        self.db.execute(sql, params![e.time, e.user, e.source, e.action, e.detail])?;
+        let severity = if action.ends_with("failed") { Severity::Warning } else { Severity::Info };
+        self.syslog.send("audit", severity, &e);
+        Ok(())
+    }
+
+    /// Records something the firewall noticed or did by itself.
+    pub fn event(&mut self, severity: Severity, action: &str, detail: &str) -> Result<()> {
+        let sql = "INSERT INTO audit (time, user, source, action, detail) VALUES (?1, 'system', '', ?2, ?3)";
+        self.db.execute(sql, params![now(), action, detail])?;
+        self.syslog.send("event", severity, &serde_json::json!({"action": action, "detail": detail}));
         Ok(())
     }
 
@@ -419,7 +461,7 @@ mod tests {
     const PW: &str = "correct horse battery";
 
     fn open() -> Accounts {
-        let mut a = Accounts::open(Path::new(":memory:")).unwrap();
+        let mut a = Accounts::open(Path::new(":memory:"), Arc::default()).unwrap();
         a.set("root", "superuser", Some(PW)).unwrap();
         a.set("bob", "readonly", Some(PW)).unwrap();
         a
@@ -434,6 +476,17 @@ mod tests {
 
     fn role(a: &mut Accounts, token: &str, now: u64) -> Option<String> {
         a.session(token, now, &Config::empty("fw".parse().unwrap())).unwrap().map(|a| a.role)
+    }
+
+    #[test]
+    fn password_from_proxmox() {
+        let mut a = open();
+        // openssl passwd -5 -salt saltsalt "correct horse battery"
+        a.set_hashed("admin", "superuser", "$5$saltsalt$lJBntEo62mus/ovk43htFvkabtoMEkzjosQqenAm4h8").unwrap();
+        assert_eq!(login(&mut a, "admin", "wrong", None, "ip", 0), Err(Error::WrongLogin));
+        login(&mut a, "admin", PW, None, "ip", 0).unwrap();
+        assert!(a.get("admin").unwrap().unwrap().1.starts_with("$argon2id$"));
+        login(&mut a, "admin", PW, None, "ip", 0).unwrap();
     }
 
     #[test]

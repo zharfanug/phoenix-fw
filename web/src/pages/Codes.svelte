@@ -18,6 +18,7 @@
 <Dialog title={on ? "Turn off login codes" : "Turn on login codes"} action={on ? "Turn off" : "Turn on"} onsubmit={save} {onclose}>
   {#if setup}
     {#await setup then { secret, qr }}
+      {#if session.me?.codes_required}<p>This firewall requires login codes for everyone.</p>{/if}
       <p>Scan this with an authenticator app, then enter the code it shows.</p>
       <svg class="qr" viewBox="-4 -4 {qr.size + 8} {qr.size + 8}" role="img" aria-label="QR code"><path d={qr.path} /></svg>
       <p class="dim">Or enter this key: <code>{secret.match(/.{1,4}/g)!.join(" ")}</code></p>

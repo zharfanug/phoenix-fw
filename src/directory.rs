@@ -4,16 +4,13 @@
 //! the user's password. Connections are always encrypted and the certificate
 //! is always checked.
 
-use crate::model::{Dn, Ldap, LdapGroup, LdapTls};
-use ldap3::{LdapConnAsync, LdapConnSettings, LdapError, Scope, SearchEntry, SearchOptions, ldap_escape};
-use rustls::{
-    ClientConfig, RootCertStore,
-    pki_types::{CertificateDer, pem::PemObject},
+use crate::{
+    model::{Dn, Ldap, LdapGroup, LdapTls},
+    tls,
 };
-use std::{sync::Arc, time::Duration};
+use ldap3::{LdapConnAsync, LdapConnSettings, LdapError, Scope, SearchEntry, SearchOptions, ldap_escape};
+use std::time::Duration;
 
-/// Public certificate authorities, for servers without `ca`.
-const PUBLIC_CAS: &str = "/etc/ssl/certs/ca-certificates.crt";
 /// For each server, from connecting to the last answer.
 const PATIENCE: Duration = Duration::from_secs(5);
 const WRONG_PASSWORD: u32 = 49;
@@ -38,26 +35,6 @@ impl From<LdapError> for Error {
     }
 }
 
-/// Reads certificates in PEM form.
-pub fn read_ca(pem: &str) -> Result<RootCertStore, String> {
-    let mut roots = RootCertStore::empty();
-    for c in CertificateDer::pem_slice_iter(pem.as_bytes()) {
-        roots.add(c.map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-    }
-    if roots.is_empty() { Err("there is no certificate in PEM form".into()) } else { Ok(roots) }
-}
-
-fn tls(c: &Ldap) -> Result<Arc<ClientConfig>, String> {
-    let roots = if c.ca.is_empty() {
-        read_ca(&std::fs::read_to_string(PUBLIC_CAS).map_err(|e| format!("{PUBLIC_CAS}: {e}"))?)?
-    } else {
-        read_ca(&c.ca)?
-    };
-    let crypto = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let config = ClientConfig::builder_with_provider(crypto).with_safe_default_protocol_versions().map_err(|e| e.to_string())?;
-    Ok(Arc::new(config.with_root_certificates(roots).with_no_client_auth()))
-}
-
 /// Finds a user, and checks the password if there is one. The servers are
 /// tried in order until one answers.
 pub async fn find(c: &Ldap, secret: &str, user: &str, password: Option<&str>) -> Result<Found, Error> {
@@ -65,7 +42,7 @@ pub async fn find(c: &Ldap, secret: &str, user: &str, password: Option<&str>) ->
     if user.is_empty() || password.is_some_and(str::is_empty) {
         return Err(Error::WrongLogin);
     }
-    let tls = tls(c).map_err(Error::Failed)?;
+    let tls = tls::client(&c.ca).map_err(Error::Failed)?;
     let mut problems = Vec::new();
     for server in &c.servers {
         let (scheme, port) = match c.tls {

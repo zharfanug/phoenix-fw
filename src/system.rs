@@ -114,6 +114,25 @@ pub fn route(to: Ipv4Addr) -> Result<Hop, String> {
     })
 }
 
+/// Restarts the machine.
+pub fn restart() -> Result<(), String> {
+    run("systemctl", &["reboot"]).map(drop)
+}
+
+/// Which services run besides ours, and whether this configuration needs them.
+fn services(c: &Config) -> [(&'static str, bool); 3] {
+    [("phoenix-unbound", true), ("phoenix-chrony", !c.ntp.is_empty()), ("phoenix-kea", !c.dhcp.is_empty())]
+}
+
+/// Needed services that do not run.
+pub fn stopped(c: &Config) -> Result<Vec<String>, String> {
+    let wanted: Vec<_> = services(c).into_iter().filter(|(_, w)| *w).map(|(unit, _)| unit).collect();
+    // It fails when one does not run, and still prints all states.
+    let out = Command::new("systemctl").arg("is-active").args(&wanted).output().map_err(|e| format!("systemctl: {e}"))?;
+    let states = String::from_utf8_lossy(&out.stdout).into_owned();
+    Ok(wanted.iter().zip(states.lines()).filter(|(_, s)| *s != "active").map(|(unit, _)| unit.to_string()).collect())
+}
+
 impl System {
     fn nft(&self) -> PathBuf {
         self.run.join("ruleset.nft")
@@ -271,11 +290,7 @@ impl Apply for System {
         if network {
             run("networkctl", &["reload"])?;
         }
-        for (path, unit, wanted) in [
-            (self.unbound(), "phoenix-unbound", true),
-            (self.chrony(), "phoenix-chrony", !c.ntp.is_empty()),
-            (self.kea(), "phoenix-kea", !c.dhcp.is_empty()),
-        ] {
+        for (path, (unit, wanted)) in [self.unbound(), self.chrony(), self.kea()].into_iter().zip(services(c)) {
             let changed = put(&path, &files[&path]).map_err(io)?;
             // Kea binds to addresses, so it must follow network changes.
             let verb = match (wanted, changed || (network && unit == "phoenix-kea")) {

@@ -37,10 +37,34 @@ in
   boot.growPartition = true;
   boot.loader = {
     timeout = 3;
-    systemd-boot = { enable = true; configurationLimit = 4; editor = false; };
+    systemd-boot = {
+      enable = true;
+      configurationLimit = 4;
+      editor = false;
+      # A new release gets one try. If it does not work, the old one starts.
+      bootCounting = { enable = true; tries = 1; };
+    };
   };
   boot.initrd.availableKernelModules = [ "ahci" "sd_mod" "sr_mod" "vmw_pvscsi" "virtio_pci" "virtio_scsi" "virtio_blk" ];
-  boot.kernelParams = [ "console=ttyS0" "console=tty0" ];
+  boot.kernelParams = [ "console=ttyS0" "console=tty0" "panic=10" ];
+
+  # Decides whether a release on trial works. Runs only then.
+  systemd.services.phoenix-healthy = {
+    description = "Wait until the firewall works";
+    requiredBy = [ "boot-complete.target" ];
+    before = [ "boot-complete.target" ];
+    onFailure = [ "phoenix-return.service" ];
+    serviceConfig = { Type = "oneshot"; RemainAfterExit = true; TimeoutStartSec = lib.mkDefault 180; };
+    script = "until [ -e /run/phoenix/ready ]; do sleep 1; done";
+  };
+  systemd.services.phoenix-return = {
+    description = "Restart with the release before a failed upgrade";
+    serviceConfig.Type = "oneshot";
+    # Only for the release on trial, so two broken ones cannot take turns.
+    script = ''
+      if grep -qF "\"$(readlink -f /run/booted-system)\"" /var/lib/phoenix/upgrade.json; then systemctl reboot; fi
+    '';
+  };
 
   virtualisation.vmware.guest = { enable = true; headless = true; };
   services.qemuGuest.enable = true;

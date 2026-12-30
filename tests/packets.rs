@@ -159,7 +159,7 @@ fn traffic_log() {
     let path = dir.path().join("logs.db");
     let config: Config = serde_json::from_value(base()).unwrap();
     let mut names = Some(Names::new(&config));
-    logs::collect(&path, move || names.take()).unwrap();
+    logs::collect(&path, Default::default(), move || names.take()).unwrap();
     sleep(Duration::from_millis(500));
 
     assert_eq!(get("client", "198.51.100.2", 80), "server 198.51.100.1");

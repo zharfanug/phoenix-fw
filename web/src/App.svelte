@@ -9,11 +9,13 @@
   import Capture from "./pages/Capture.svelte";
   import Commit from "./pages/Commit.svelte";
   import Form from "./pages/Form.svelte";
+  import Health from "./pages/Health.svelte";
   import Leases from "./pages/Leases.svelte";
   import List from "./pages/List.svelte";
   import Login from "./pages/Login.svelte";
   import Password from "./pages/Password.svelte";
   import PolicyTest from "./pages/PolicyTest.svelte";
+  import Releases from "./pages/Releases.svelte";
   import Traffic from "./pages/Traffic.svelte";
   import Versions from "./pages/Versions.svelte";
 
@@ -59,6 +61,8 @@
 {#await ready then}
   {#if !session.me}
     <Login />
+  {:else if session.me.codes_required}
+    <Codes onclose={() => attempt(() => (session.me?.mfa ? session.start() : session.logout()))} />
   {:else}
     {#if session.status.undo_at !== null}
       <div class="banner" role="status">
@@ -73,6 +77,7 @@
         {#each tabs as t (t)}<a href="#{pagesOf(t)[0]![0]}" aria-current={t === tab}>{t}</a>{/each}
       </nav>
       <span class="space"></span>
+      {#if session.status.alerts}<a class="alerts" href="#health">{session.status.alerts} {session.status.alerts === 1 ? "alert" : "alerts"}</a>{/if}
       {#if session.me.rights.edit.length}
         <button class="primary" disabled={session.status.undo_at !== null} onclick={() => (committing = true)}>Commit</button>
       {/if}
@@ -89,12 +94,14 @@
       {#key page}
         {#if page === "traffic"}<Traffic />
         {:else if page === "leases"}<Leases />
+        {:else if page === "health"}<Health />
         {:else if page === "capture"}<Capture />
         {:else if page === "test"}<PolicyTest />
         {:else if page === "versions"}<Versions />
+        {:else if page === "releases"}<Releases />
         {:else if page === "admins"}<Admins />
         {:else if page === "audit"}<Audit />
-        {:else if page === "dns" || page === "device"}<Form {page} />
+        {:else if page === "dns" || page === "device" || page === "syslog"}<Form {page} />
         {:else if page === "ldap"}<Form {page} />{#if session.me.rights.superuser}<Directory />{/if}
         {:else}<List {page} />{/if}
       {/key}

@@ -45,6 +45,14 @@ in
       type = lib.types.package;
       description = "The files of the web interface.";
     };
+    version = lib.mkOption {
+      type = lib.types.str;
+      description = "Version of the whole system, shown to administrators.";
+    };
+    upgradeKeys = lib.mkOption {
+      type = lib.types.path;
+      description = "Ed25519 public keys that may sign upgrades, in hexadecimal, one per line.";
+    };
   };
 
   config = {
@@ -57,6 +65,7 @@ in
       resolvconf.enable = false;
     };
     environment.etc."resolv.conf".text = "nameserver 127.0.0.1\n";
+    environment.etc."phoenix/version".text = "${cfg.version}\n";
     services.resolved.enable = false;
     services.timesyncd.enable = false;
     systemd.network.wait-online.enable = false;
@@ -137,9 +146,10 @@ in
         wantedBy = [ "multi-user.target" ];
         requires = [ "phoenix-closed.service" ];
         after = [ "phoenix-closed.service" "systemd-networkd.service" "systemd-tmpfiles-setup.service" "vmware.service" ];
-        path = with pkgs; [ conntrack-tools iproute2 kea nettools nftables open-vm-tools-headless shadow systemd tcpdump unbound util-linux ];
+        path = with pkgs; [ conntrack-tools iproute2 kea nettools nftables nix open-vm-tools-headless shadow systemd tcpdump unbound util-linux zstd ];
         environment = {
           PHOENIX_WEB = "${cfg.web}";
+          PHOENIX_UPGRADE_KEYS = "${cfg.upgradeKeys}";
           KEA_LOCKFILE_DIR = "/run/phoenix";
           KEA_PIDFILE_DIR = "/run/phoenix";
           KEA_DHCP_DATA_DIR = "/var/lib/kea";

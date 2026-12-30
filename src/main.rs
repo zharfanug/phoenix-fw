@@ -7,23 +7,27 @@ use phoenixd::{
     access::SUPERUSER,
     accounts::{self, Accounts, MIN_PASSWORD},
     api::{self, App},
-    first_boot::Settings,
+    first_boot::{Password, Settings},
+    health::{self, Alerts, Reading},
     logs::{self, Names},
     model::Config,
     nft::{self, Live},
+    release,
     store::{Store, now},
+    syslog::{Forwarder, Severity},
     system::{self, System},
     web,
 };
 use std::{
     error::Error,
+    fmt::Display,
     fs,
     io::Write,
-    net::SocketAddr,
+    net::{SocketAddr, TcpListener},
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::Path,
     process::{Command, Stdio},
-    sync::Arc,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
 };
 
@@ -34,6 +38,8 @@ const LISTEN: ([u8; 4], u16) = ([0, 0, 0, 0], 443);
 /// Account for both the web interface and the console.
 const ADMIN: &str = "admin";
 const SSH_KEYS: &str = "/var/lib/phoenix-ssh/admin";
+/// Drive with the settings of a VM on Proxmox.
+const CLOUD_INIT: &str = "/dev/disk/by-label/cidata";
 /// Text above the console login, read by agetty.
 const ISSUE: &str = "/run/issue.d/phoenix.issue";
 
@@ -51,7 +57,7 @@ fn main() -> Res {
 
 /// Gives the first administrator a new password and turns the codes off.
 fn reset_admin() -> Res {
-    let mut accounts = Accounts::open(&Path::new(DATA).join("state.db"))?;
+    let mut accounts = Accounts::open(&Path::new(DATA).join("state.db"), Arc::default())?;
     let password = accounts::random_text();
     accounts.audit("console", "", "reset administrator", ADMIN)?;
     accounts.set(ADMIN, SUPERUSER, Some(&password))?;
@@ -66,18 +72,32 @@ fn reset_admin() -> Res {
 async fn serve() -> Res {
     let data = Path::new(DATA);
     let mut store = Store::open(data, System::default(), Config::empty("phoenix".parse()?))?;
-    let mut accounts = Accounts::open(&data.join("state.db"))?;
-    if store.state().running == 0 {
+    let syslog = Arc::new(Forwarder::default());
+    let mut accounts = Accounts::open(&data.join("state.db"), syslog.clone())?;
+    let before = store.state().running;
+    let mut works = true;
+    if before == 0 {
         first_boot(&mut store, &mut accounts)?;
-    } else if let Err(e) = store.boot() {
-        // Stay up: the rules loaded before the network still block everything,
-        // and the console can be used to repair.
-        eprintln!("the saved configuration could not be applied: {e}");
+    } else {
+        let result = store.boot();
+        if let Ok(c) = store.running() {
+            syslog.configure(&c);
+        }
+        report_undo(&mut accounts, before, store.state().running);
+        if let Some(n) = store.unreadable() {
+            accounts.event(Severity::Warning, "version skipped", &format!("this release cannot read version {n}, using {before}"))?;
+        }
+        if let Err(e) = result {
+            // Stay up: the rules loaded before the network still block
+            // everything, and the console can be used to repair.
+            eprintln!("the saved configuration could not be applied: {e}");
+            works = false;
+        }
     }
 
     show_issue(data);
 
-    let app = Arc::new(App { store: store.into(), accounts: accounts.into(), logs: data.join("logs.db") });
+    let app = Arc::new(App { store: store.into(), accounts: accounts.into(), data: data.into(), syslog, alerts: Alerts::default().into() });
     let (names, mut seen) = (app.clone(), 0);
     let new_names = move || {
         // A commit holds the lock for a while. The next batch asks again.
@@ -88,37 +108,94 @@ async fn serve() -> Res {
         Some(Names::new(&c))
     };
     // A damaged log must not stop the firewall.
-    if let Err(e) = logs::collect(&app.logs, new_names) {
+    if let Err(e) = logs::collect(&app.logs(), app.syslog.clone(), new_names) {
         eprintln!("the traffic log is off: {e}");
     }
     let timer = app.clone();
-    std::thread::spawn(move || {
-        let mut last = None;
-        loop {
-            std::thread::sleep(Duration::from_secs(1));
-            let mut store = timer.store.lock().unwrap_or_else(|e| e.into_inner());
-            if let Err(e) = store.tick(now()) {
-                eprintln!("undoing the unconfirmed commit failed, trying again: {e}");
-            }
-            // Say it once, not every second.
-            let error = store.refresh(now()).err().map(|e| e.to_string());
-            if error != last
-                && let Some(e) = &error
-            {
-                eprintln!("following DHCP leases failed, trying again: {e}");
-            }
-            last = error;
-        }
-    });
+    std::thread::spawn(move || watch(&timer));
 
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let tls = tls(&data.join("tls-cert.pem"), &data.join("tls-key.pem")).await?;
     println!("listening on port {}", LISTEN.1);
     let web = std::env::var("PHOENIX_WEB").map_err(|_| "PHOENIX_WEB must name the directory of the web interface")?;
-    let router = api::router(app).merge(web::router(Path::new(&web))?);
+    let router = api::router(app.clone()).merge(web::router(Path::new(&web))?);
     let service = router.into_make_service_with_connect_info::<SocketAddr>();
-    axum_server::bind_rustls(LISTEN.into(), tls).serve(service).await?;
+    let listener = TcpListener::bind(SocketAddr::from(LISTEN))?;
+    listener.set_nonblocking(true)?;
+    if works {
+        std::thread::spawn(move || {
+            if let Some((severity, action, detail)) = release::ready(&app.data)
+                && let Err(e) = lock(&app.accounts).event(severity, action, &detail)
+            {
+                eprintln!("{action}: {detail}, not recorded: {e}");
+            }
+        });
+    }
+    axum_server::from_tcp_rustls(listener, tls)?.serve(service).await?;
     Ok(())
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// What the firewall does by itself, every second.
+fn watch(app: &App<System>) {
+    let mut last: Option<String> = None;
+    let mut config = (0, Config::empty("phoenix".parse().expect("a valid name")));
+    for second in 1..=u64::MAX {
+        std::thread::sleep(Duration::from_secs(1));
+        let mut store = lock(&app.store);
+        let before = store.state().running;
+        let undo = store.tick(now()).err().map(|e| format!("undoing the unconfirmed commit failed: {e}"));
+        let follow = store.refresh(now()).err().map(|e| format!("following DHCP leases failed: {e}"));
+        let running = store.state().running;
+        if running != config.0
+            && let Ok(c) = store.running()
+        {
+            app.syslog.configure(&c);
+            config = (running, c);
+        }
+        drop(store);
+        report_undo(&mut lock(&app.accounts), before, running);
+
+        // Say it once, not every second.
+        let error = undo.or(follow);
+        if error != last
+            && let Some(e) = &error
+        {
+            eprintln!("{e}, trying again");
+        }
+        last = error;
+        if second % health::INTERVAL == 0 {
+            look(app, &config.1, last.as_deref());
+        }
+    }
+}
+
+/// Finds out what is wrong and records what changed.
+fn look(app: &App<System>, c: &Config, error: Option<&str>) {
+    let adapters = system::adapters().unwrap_or_default();
+    let stopped = system::stopped(c).unwrap_or_default();
+    let mut troubles = health::troubles(c, &Reading::take(c, &app.data), &adapters, &stopped, &app.syslog.status());
+    // Without the details, which may change each time.
+    troubles.extend(error.and_then(|e| Some(e.split_once(':')?.0.to_string())));
+    let (raised, over) = lock(&app.alerts).update(now(), &troubles);
+    let mut accounts = lock(&app.accounts);
+    let raised = raised.iter().map(|t| (Severity::Warning, "alert", t));
+    for (severity, action, text) in raised.chain(over.iter().map(|t| (Severity::Notice, "alert over", t))) {
+        if let Err(e) = accounts.event(severity, action, text) {
+            eprintln!("{action}: {text}, not recorded: {e}");
+        }
+    }
+}
+
+fn report_undo(accounts: &mut Accounts, before: u32, after: u32) {
+    if before != after
+        && let Err(e) = accounts.event(Severity::Warning, "commit undone", &format!("version {before} was not confirmed, back to {after}"))
+    {
+        eprintln!("the undone commit was not recorded: {e}");
+    }
 }
 
 /// Shows the management address on the console. Failing is harmless.
@@ -146,28 +223,60 @@ fn private_file(path: &Path, content: &str) -> Res {
     Ok(f.sync_all()?)
 }
 
-fn first_boot(store: &mut Store<System>, accounts: &mut Accounts) -> Res {
+/// The properties that vSphere hands to the VM.
+fn vsphere_settings() -> Option<Settings> {
     let ovf = Command::new("vmware-rpctool").arg("info-get guestinfo.ovfEnv").stderr(Stdio::null()).output();
-    let xml = ovf.ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
-    let settings = match xml.as_deref().map(Settings::from_ovf) {
-        Some(Ok(s)) => s,
-        Some(Err(e)) => {
-            eprintln!("the VM properties are not readable: {e}");
-            Settings::default()
-        }
-        None => Settings::default(),
-    };
+    let out = ovf.ok().filter(|o| o.status.success())?;
+    readable("VM properties", Settings::from_ovf(&String::from_utf8_lossy(&out.stdout)))
+}
 
-    let given = settings.password.clone().filter(|p| p.chars().count() >= MIN_PASSWORD && !p.contains(['\n', '\r']));
-    let password = given.clone().unwrap_or_else(accounts::random_text);
-    accounts.set(ADMIN, SUPERUSER, Some(&password))?;
+/// The cloud-init drive that Proxmox attaches.
+fn proxmox_settings() -> Option<Settings> {
+    if !Path::new(CLOUD_INIT).exists() {
+        return None;
+    }
+    let dir = Path::new("/run/phoenix/cloud-init");
+    let read = || -> Res<Settings> {
+        fs::create_dir_all(dir)?;
+        if !Command::new("mount").args(["-o", "ro,nodev,nosuid,noexec", CLOUD_INIT]).arg(dir).status()?.success() {
+            return Err("mount failed".into());
+        }
+        let text = |name: &str| fs::read_to_string(dir.join(name));
+        let (user, network) = (text("user-data"), text("network-config"));
+        let _ = Command::new("umount").arg(dir).status();
+        Ok(Settings::from_cloud_init(&user?, &network.unwrap_or_default())?)
+    };
+    readable("cloud-init drive", read())
+}
+
+fn readable<E: Display>(what: &str, s: Result<Settings, E>) -> Option<Settings> {
+    s.map_err(|e| eprintln!("the {what} cannot be read: {e}")).ok()
+}
+
+fn first_boot(store: &mut Store<System>, accounts: &mut Accounts) -> Res {
+    let settings = vsphere_settings().or_else(proxmox_settings).unwrap_or_default();
+
+    let given = settings.password.clone().filter(|p| match p {
+        Password::Plain(p) => p.chars().count() >= MIN_PASSWORD && !p.contains(['\n', '\r']),
+        Password::Hashed(p) => !p.contains(['\n', '\r', ':']),
+    });
+    let mut first_login = String::new();
+    let password = given.unwrap_or_else(|| {
+        let p = accounts::random_text();
+        first_login = format!("First login: {ADMIN} / {p}  (change this password)\n");
+        Password::Plain(p)
+    });
+    match &password {
+        Password::Plain(p) => accounts.set(ADMIN, SUPERUSER, Some(p))?,
+        Password::Hashed(p) => accounts.set_hashed(ADMIN, SUPERUSER, p)?,
+    }
     if let Err(e) = console_account(&password, settings.ssh_key.as_deref()) {
         eprintln!("console account: {e}");
     }
 
     let adapters = system::adapters()?;
     let config = settings.config(&adapters).or_else(|e| {
-        eprintln!("the VM properties cannot be used, trying DHCP: {e}");
+        eprintln!("the settings of the VM cannot be used, trying DHCP: {e}");
         Settings { mac: settings.mac.clone(), ..Settings::default() }.config(&adapters)
     })?;
     let nic = config.interfaces[0].name.clone();
@@ -175,16 +284,16 @@ fn first_boot(store: &mut Store<System>, accounts: &mut Accounts) -> Res {
     store.commit("system", "First boot", now(), None)?;
 
     // The console replaces \4{nic} with the current address.
-    let mut issue = format!("\nPhoenix FW\nManagement: https://\\4{{{nic}}}/\n");
-    if given.is_none() {
-        issue += &format!("First login: {ADMIN} / {password}  (change this password)\n");
-    }
-    private_file(&Path::new(DATA).join("issue"), &(issue + "\n"))
+    private_file(&Path::new(DATA).join("issue"), &format!("\nPhoenix FW\nManagement: https://\\4{{{nic}}}/\n{first_login}\n"))
 }
 
 /// Sets the console password and SSH key of the administrator.
-fn console_account(password: &str, ssh_key: Option<&str>) -> Res {
-    let mut p = Command::new("chpasswd").stdin(Stdio::piped()).spawn()?;
+fn console_account(password: &Password, ssh_key: Option<&str>) -> Res {
+    let (args, password): (&[&str], _) = match password {
+        Password::Plain(p) => (&[], p),
+        Password::Hashed(p) => (&["--encrypted"], p),
+    };
+    let mut p = Command::new("chpasswd").args(args).stdin(Stdio::piped()).spawn()?;
     p.stdin.take().ok_or("no input")?.write_all(format!("{ADMIN}:{password}\n").as_bytes())?;
     if !p.wait()?.success() {
         return Err("chpasswd failed".into());

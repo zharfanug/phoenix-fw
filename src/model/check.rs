@@ -1,5 +1,5 @@
 use super::*;
-use crate::{access, directory};
+use crate::{access, tls};
 use std::collections::{HashMap, HashSet};
 
 impl Config {
@@ -26,6 +26,11 @@ impl Config {
         unique("NAT rule", self.nat.iter().map(|r| (&r.id, &r.name)), &mut p);
 
         self.check_ldap(&mut p);
+        if !self.syslog.ca.is_empty()
+            && let Err(e) = tls::read_ca(&self.syslog.ca)
+        {
+            p.push(format!("syslog: the CA certificate is not valid: {e}"));
+        }
         self.check_interfaces(&zones, &mut p);
         self.check_routes(&mut p);
         self.check_objects(&mut p);
@@ -60,7 +65,7 @@ impl Config {
             p.push("LDAP: the bind account and the search base are needed".into());
         }
         if !l.ca.is_empty()
-            && let Err(e) = directory::read_ca(&l.ca)
+            && let Err(e) = tls::read_ca(&l.ca)
         {
             p.push(format!("LDAP: the CA certificate is not valid: {e}"));
         }

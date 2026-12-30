@@ -38,6 +38,14 @@
           locations."/".return = "200 $remote_addr";
         };
       };
+      services.rsyslogd = {
+        enable = true;
+        defaultConfig = ''
+          module(load="imtcp")
+          input(type="imtcp" port="514")
+          *.* /var/log/received
+        '';
+      };
     };
   };
 
@@ -97,6 +105,45 @@
         ended = logged("action=allow&port=80")[0]
         assert ended["nat_source"] == "198.51.100.1" and ended["received"] > 0 and not ended["open"], ended
 
+    with subtest("syslog, alerts and metrics"):
+        def send_logs(c):
+            c["syslog"] = {"servers": ["198.51.100.2"], "transport": "tcp", "traffic": True}
+
+        def health():
+            return api("GET", "health")[0]
+
+        def received(*words, timeout=20):
+            tests = " | ".join(f"grep -aF '{w}'" for w in words)
+            server.wait_until_succeeds(f"cat /var/log/received | {tests}", timeout=timeout)
+
+        token = api("PUT", "tokens/prometheus", {"role": "readonly"})[0]["token"]
+        commit(send_logs)
+        firewall.wait_until_succeeds("ss -tn dst 198.51.100.2:514 | grep ESTAB", timeout=20)
+        api("GET", "admins")
+        api("PUT", "admins/carol", {"role": "readonly", "password": "a long enough password"})
+        client.succeed(fetch(80))
+        client.fail(fetch(81))
+        received("fw1 phoenixd", '"set administrator"', '"carol readonly"')
+        received('"action":"deny"', '"destination_port":81')
+        firewall.succeed("conntrack -D -p tcp --dport 80")
+        received('"rule":"Web"', '"nat_source":"198.51.100.1"')
+        assert health()["syslog"][0]["connected"] and health()["alerts"] == [], health()
+
+        server.succeed("systemctl stop syslog.socket syslog.service")
+        firewall.succeed("systemctl stop phoenix-kea")
+        firewall.wait_until_succeeds("curl -sSkf -b /tmp/jar https://127.0.0.1/api/v1/status | grep '\"alerts\":2'", timeout=60)
+        texts = [a["text"] for a in health()["alerts"]]
+        assert texts == ["service phoenix-kea is not running", "syslog server 198.51.100.2 cannot be reached"], texts
+        metrics = firewall.succeed(f"curl -sSkf -H 'Authorization: Bearer {token}' https://127.0.0.1/api/v1/metrics")
+        print(metrics)
+        assert "phoenix_alerts 2" in metrics and 'phoenix_rule_sessions_total{rule="Web"}' in metrics, metrics
+        assert 'phoenix_interface_sent_bytes_total{interface="eth2"} 0\n' not in metrics
+        # What happened meanwhile arrives later.
+        server.succeed("systemctl start syslog.service")
+        received('"alert"', "phoenix-kea is not running")
+        firewall.succeed("systemctl start phoenix-kea")
+        received('"alert over"', "phoenix-kea is not running", timeout=60)
+
     with subtest("policy test and packet capture"):
         address = client.succeed("ip -4 -o addr show eth1").split("inet ")[1].split("/")[0]
         question = f"policy-test?source={address}&destination=198.51.100.2&protocol=tcp&port="
@@ -152,6 +199,7 @@
         client.fail(fetch(80))
         client.wait_until_succeeds(fetch(80), timeout=40)
         assert api("GET", "status")[0]["running"] == before
+        assert any(e["action"] == "commit undone" for e in api("GET", "audit")[0])
 
     with subtest("reboot"):
         firewall.shutdown()

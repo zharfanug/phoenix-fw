@@ -1,13 +1,21 @@
 //! First configuration, from the settings given when the VM was deployed.
 
-use crate::{model::*, system::Adapter};
+use crate::{accounts::is_crypt, model::*, system::Adapter};
 use std::net::Ipv4Addr;
+use yaml_rust2::{Yaml, YamlLoader};
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Password {
+    Plain(String),
+    /// In the form of `/etc/shadow`. Proxmox gives no other.
+    Hashed(String),
+}
 
 /// Settings from the VM properties. Everything is optional.
 #[derive(Debug, Default, PartialEq)]
 pub struct Settings {
     pub hostname: Option<String>,
-    pub password: Option<String>,
+    pub password: Option<Password>,
     pub address: Option<String>,
     pub gateway: Option<String>,
     pub ssh_key: Option<String>,
@@ -26,12 +34,53 @@ impl Settings {
         };
         Ok(Settings {
             hostname: property("hostname"),
-            password: property("admin_password"),
+            password: property("admin_password").map(Password::Plain),
             address: property("mgmt_address"),
             gateway: property("mgmt_gateway"),
             ssh_key: property("ssh_key"),
             mac: doc.descendants().find(|n| n.has_tag_name_local("Adapter")).and_then(|n| attr(n, "mac")),
         })
+    }
+
+    /// Reads a cloud-init drive of the "NoCloud" type, as Proxmox makes it.
+    pub fn from_cloud_init(user_data: &str, network: &str) -> Result<Self, String> {
+        let read =
+            |text: &str| YamlLoader::load_from_str(text).map(|d| d.into_iter().next().unwrap_or(Yaml::Null)).map_err(|e| e.to_string());
+        let text = |v: &Yaml| v.as_str().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        let (user, network) = (read(user_data)?, read(network)?);
+        let password = text(&user["password"]).map(|p| if is_crypt(&p) { Password::Hashed(p) } else { Password::Plain(p) });
+        let mut s = Settings {
+            // Only the first part, if someone named the VM fw1.example.com.
+            hostname: text(&user["hostname"]).and_then(|h| h.split('.').next().map(String::from)),
+            password,
+            ssh_key: user["ssh_authorized_keys"]
+                .as_vec()
+                .map(|keys| keys.iter().filter_map(text).collect::<Vec<_>>().join("\n"))
+                .filter(|k| !k.is_empty()),
+            ..Settings::default()
+        };
+        // The first adapter is for management. The others get their settings in
+        // the web interface.
+        let adapters = network["config"].as_vec().into_iter().flatten();
+        if let Some(first) = adapters.into_iter().find(|c| c["type"].as_str() == Some("physical")) {
+            s.mac = text(&first["mac_address"]);
+            let subnets = first["subnets"].as_vec().into_iter().flatten();
+            if let Some(net) = subnets.into_iter().find(|n| n["type"].as_str() == Some("static")) {
+                let address = text(&net["address"]).ok_or("the address is missing")?;
+                s.address = Some(match text(&net["netmask"]) {
+                    Some(mask) if !address.contains('/') => {
+                        let bits = mask.parse::<Ipv4Addr>().map_err(|_| format!("{mask:?} is not a network mask"))?.to_bits();
+                        if bits.leading_ones() + bits.trailing_zeros() < 32 {
+                            return Err(format!("{mask:?} is not a network mask"));
+                        }
+                        format!("{address}/{}", bits.leading_ones())
+                    }
+                    _ => address,
+                });
+                s.gateway = text(&net["gateway"]);
+            }
+        }
+        Ok(s)
     }
 
     /// A configuration with only the management interface. It has no zone, so
@@ -105,10 +154,29 @@ mod tests {
     #[test]
     fn vsphere() {
         let s = Settings::from_ovf(OVF).unwrap();
-        assert_eq!((s.password.as_deref(), &s.ssh_key), (Some("a<b&c"), &None));
+        assert_eq!((s.password.clone(), &s.ssh_key), (Some(Password::Plain("a<b&c".into())), &None));
         let c = s.config(&[adapter("ens161", "00:50:56:00:00:01"), adapter("ens192", "00:50:56:00:00:02")]).unwrap();
         assert_eq!(c.interfaces[0].name.to_string(), "ens192");
         assert_eq!((c.interfaces[0].mode, c.routes.len()), (Mode::Static, 1));
+    }
+
+    #[test]
+    fn proxmox() {
+        let user = "#cloud-config\nhostname: fw1.example.com\nmanage_etc_hosts: true\nuser: admin\npassword: $5$salt$hash\nssh_authorized_keys:\n  - ssh-ed25519 AAAA one\n  - ssh-ed25519 BBBB two\nchpasswd:\n  expire: False\nusers:\n  - default\n";
+        let fixed = "version: 1\nconfig:\n    - type: physical\n      name: eth0\n      mac_address: 'bc:24:11:00:00:02'\n      subnets:\n      - type: static\n        address: '192.0.2.10'\n        netmask: '255.255.255.128'\n        gateway: '192.0.2.1'\n    - type: nameserver\n      address:\n      - '192.0.2.53'\n";
+        let s = Settings::from_cloud_init(user, fixed).unwrap();
+        assert_eq!(s.password, Some(Password::Hashed("$5$salt$hash".into())));
+        assert_eq!(s.ssh_key.as_deref(), Some("ssh-ed25519 AAAA one\nssh-ed25519 BBBB two"));
+        let c = s.config(&[adapter("ens18", "bc:24:11:00:00:01"), adapter("ens19", "BC:24:11:00:00:02")]).unwrap();
+        assert_eq!((c.hostname.to_string().as_str(), c.interfaces[0].name.to_string().as_str()), ("fw1", "ens19"));
+        assert_eq!((c.interfaces[0].address.unwrap().to_string().as_str(), c.routes.len()), ("192.0.2.10/25", 1));
+
+        let dhcp = "version: 1\nconfig:\n    - type: physical\n      name: eth0\n      mac_address: 'bc:24:11:00:00:02'\n      subnets:\n      - type: dhcp4\n";
+        let s = Settings::from_cloud_init("#cloud-config\nhostname: fw1\npassword: plain text\n", dhcp).unwrap();
+        assert_eq!((s.address, s.password), (None, Some(Password::Plain("plain text".into()))));
+        assert_eq!(Settings::from_cloud_init("", "").unwrap(), Settings::default());
+        assert!(Settings::from_cloud_init("a: [", "").is_err());
+        assert!(Settings::from_cloud_init("", &fixed.replace("255.128", "0.255")).is_err());
     }
 
     #[test]

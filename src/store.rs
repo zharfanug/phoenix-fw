@@ -96,6 +96,8 @@ pub struct Store<A> {
     state: State,
     /// Used until something is committed.
     initial: Config,
+    /// The version that should run, if this release cannot read it.
+    unreadable: Option<u32>,
 }
 
 pub fn now() -> u64 {
@@ -107,7 +109,32 @@ impl<A: Apply> Store<A> {
         let dir = dir.into();
         fs::create_dir_all(dir.join("versions"))?;
         let state = read(&dir.join("state.json"))?.unwrap_or_default();
-        Ok(Store { dir, system, state, initial })
+        let mut s = Store { dir, system, state, initial, unreadable: None };
+        s.skip_unreadable()?;
+        Ok(s)
+    }
+
+    /// After a return to an older release, the latest configuration may have
+    /// parts that it does not know. Then the newest one it can read counts.
+    fn skip_unreadable(&mut self) -> Result<()> {
+        if self.candidate().is_err() && self.candidate_path().exists() {
+            fs::rename(self.candidate_path(), self.dir.join("candidate.unreadable.json"))?;
+        }
+        let wanted = self.state.running;
+        if wanted == 0 || self.version(wanted).is_ok() {
+            return Ok(());
+        }
+        if let Some(n) = (1..wanted).rev().find(|n| self.version(*n).is_ok()) {
+            self.save_state(State { running: n, pending: None, ..self.state })?;
+            self.unreadable = Some(wanted);
+        }
+        Ok(())
+    }
+
+    /// The version that was skipped at the start, because this release cannot
+    /// read it.
+    pub fn unreadable(&self) -> Option<u32> {
+        self.unreadable
     }
 
     pub fn state(&self) -> State {
@@ -329,6 +356,32 @@ mod tests {
         s.set_candidate(&host("one")).unwrap();
         assert_eq!(s.commit("admin", "first", 100, None).unwrap(), 1);
         (dir, fake, s)
+    }
+
+    #[test]
+    fn older_release_skips_what_it_cannot_read() {
+        let d = tempfile::tempdir().unwrap();
+        let initial = || Config::empty("a".parse().unwrap());
+        let open = || Store::open(d.path(), Fake::default(), initial()).unwrap();
+        let mut s = open();
+        for _ in 0..3 {
+            s.commit("root", "", 0, None).unwrap();
+        }
+        let future = |file: &str| {
+            let path = d.path().join(file);
+            let text = fs::read_to_string(&path).unwrap().replace("\"hostname\"", "\"from_the_future\": 1, \"hostname\"");
+            fs::write(path, text).unwrap();
+        };
+        s.set_candidate(&initial()).unwrap();
+        for f in ["versions/3.json", "versions/2.json", "candidate.json"] {
+            future(f);
+        }
+        let mut s = open();
+        assert_eq!((s.state().running, s.unreadable()), (1, Some(3)));
+        assert_eq!(s.candidate().unwrap(), initial());
+        assert!(d.path().join("candidate.unreadable.json").exists());
+        assert_eq!(s.commit("root", "", 0, None).unwrap(), 4, "numbers are never used twice");
+        assert_eq!(open().unreadable(), None);
     }
 
     #[test]

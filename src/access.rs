@@ -41,9 +41,11 @@ pub fn rights(role: &str, c: &Config) -> Rights {
 }
 
 /// Whether only a superuser may turn `a` into `b`. Who decides which directory
-/// groups have which role could otherwise become one.
+/// groups have which role could otherwise become one, and syslog carries the
+/// audit log away.
 pub fn superuser_only(a: &Config, b: &Config) -> bool {
-    (&a.ldap, &a.ldap_groups) != (&b.ldap, &b.ldap_groups)
+    let of = |c: &Config| (c.require_codes, c.ldap.clone(), c.ldap_groups.clone(), c.syslog.clone());
+    of(a) != of(b)
 }
 
 /// The areas in which two configurations differ.
@@ -53,8 +55,10 @@ pub fn changed(a: &Config, b: &Config) -> BTreeSet<Area> {
         hostname,
         ntp,
         roles,
+        require_codes,
         ldap,
         ldap_groups,
+        syslog,
         zones,
         interfaces,
         routes,
@@ -70,7 +74,8 @@ pub fn changed(a: &Config, b: &Config) -> BTreeSet<Area> {
     let objects =
         (addresses, address_groups, services, service_groups) == (&b.addresses, &b.address_groups, &b.services, &b.service_groups);
     let network = (zones, interfaces, routes, dhcp, dns) == (&b.zones, &b.interfaces, &b.routes, &b.dhcp, &b.dns);
-    let device = (hostname, ntp, roles, ldap, ldap_groups) == (&b.hostname, &b.ntp, &b.roles, &b.ldap, &b.ldap_groups);
+    let device = (hostname, ntp, roles, require_codes, ldap, ldap_groups, syslog)
+        == (&b.hostname, &b.ntp, &b.roles, &b.require_codes, &b.ldap, &b.ldap_groups, &b.syslog);
     [
         (Area::Policy, *policy == b.policy),
         (Area::Nat, *nat == b.nat),
