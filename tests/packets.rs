@@ -7,8 +7,10 @@
 //! Needs root and network tools, so it only runs through tests/run.sh.
 
 use phoenixd::{
+    logs::{self, Filter, Names},
     model::Config,
     nft::{self, Live},
+    system,
 };
 use serde_json::{Value, json};
 use std::{
@@ -124,6 +126,37 @@ fn base() -> Value {
     })
 }
 
+/// The sessions a rule logs, with their translation and size.
+fn traffic_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("logs.db");
+    let config: Config = serde_json::from_value(base()).unwrap();
+    let mut names = Some(Names::new(&config));
+    logs::collect(&path, move || names.take()).unwrap();
+    sleep(Duration::from_millis(500));
+
+    assert_eq!(get("client", "198.51.100.2", 80), "server 198.51.100.1");
+    assert_eq!(get("client", "198.51.100.2", 81), "");
+    assert_eq!(get("server", "198.51.100.1", 8080), "web 198.51.100.2", "a rule without logging");
+    run("conntrack -F 2>/dev/null");
+    let find = |f: &Filter| logs::search(&path, f).unwrap();
+    let done = (0..50).any(|_| {
+        sleep(Duration::from_millis(100));
+        find(&Filter::default()).iter().any(|s| s.action == "allow" && !s.open)
+    });
+    let all = find(&Filter::default());
+    assert!(done, "{all:?}");
+    let allowed = find(&Filter { action: Some("allow".into()), ..Filter::default() });
+    let [s] = &allowed[..] else { panic!("{allowed:?}") };
+    assert_eq!((s.rule.as_str(), s.from.as_str(), s.to.as_str(), s.protocol.as_str()), ("out", "lan", "wan", "tcp"));
+    assert_eq!((s.source.to_string().as_str(), s.destination_port), ("10.1.0.2", 80));
+    assert_eq!(s.nat_source.map(|a| a.to_string()).as_deref(), Some("198.51.100.1"));
+    assert!(s.nat_destination.is_none() && s.sent > 100 && s.received > 100, "{s:?}");
+    let denied = find(&Filter { port: Some(81), ..Filter::default() });
+    assert!(!denied.is_empty() && denied.iter().all(|s| s.rule == "default" && s.action == "deny" && !s.open), "{denied:?}");
+    assert!(all.iter().all(|s| s.destination_port != 8080), "{all:?}");
+}
+
 #[test]
 #[ignore = "needs root, run tests/run.sh"]
 fn packets() {
@@ -141,6 +174,8 @@ fn packets() {
     assert!(ping("client", "10.1.0.1"), "ping is allowed on lan");
     assert!(!ping("web", "10.2.0.1"), "ping is not allowed on dmz");
 
+    traffic_log();
+
     // Objects bound to a MAC follow their set, without a commit.
     let mut c = base();
     c["policy"][0]["source"] = json!(["vm"]);
@@ -152,8 +187,11 @@ fn packets() {
     assert_eq!(get("client", server, 80), "", "lease ended");
     let mut live = Live::default();
     live.members.insert("vm".parse().unwrap(), ["10.1.0.2".parse().unwrap()].into());
+    live.hits = system::hits().unwrap();
+    assert_eq!(live.hits["rule_out"], 1);
     load(&c, &live);
     assert_eq!(get("client", server, 80), "server 198.51.100.1", "members survive a commit");
+    assert_eq!(system::hits().unwrap()["rule_out"], 2, "counts survive a commit");
 
     // The first matching rule decides.
     let mut c = base();

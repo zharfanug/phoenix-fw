@@ -4,13 +4,17 @@ use crate::{
     access::{self, Rights},
     accounts::{self, Account, Accounts},
     diff::diff,
+    logs::{self, Filter},
     model::Config,
     store::{self, Apply, Store, now},
     system,
 };
 use axum::{
     Json, Router,
-    extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, Path, State, rejection::JsonRejection},
+    extract::{
+        ConnectInfo, DefaultBodyLimit, FromRequestParts, Path, Query, State,
+        rejection::{JsonRejection, QueryRejection},
+    },
     http::{HeaderMap, HeaderValue, StatusCode, header, request::Parts},
     response::{IntoResponse, Response},
     routing::{delete, get, post, put},
@@ -19,7 +23,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::HashMap,
     net::SocketAddr,
+    path::PathBuf,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
 };
@@ -29,6 +35,8 @@ const COOKIE: &str = "phoenix_session";
 pub struct App<A> {
     pub store: Mutex<Store<A>>,
     pub accounts: Mutex<Accounts>,
+    /// Database of the traffic log.
+    pub logs: PathBuf,
 }
 
 /// A panic in one request must not lock everyone out. Both stores keep their
@@ -192,6 +200,8 @@ pub fn router<A: Apply + Send + 'static>(app: Arc<App<A>>) -> Router {
         .route("/versions", get(versions::<A>))
         .route("/versions/{n}", get(version::<A>))
         .route("/versions/{n}/load", post(load::<A>))
+        .route("/traffic", get(traffic::<A>))
+        .route("/hits", get(hits::<A>))
         .route("/admins", get(admins::<A>))
         .route("/admins/{name}", delete(delete_admin::<A>).put(set_admin::<A>))
         .route("/tokens", get(tokens::<A>))
@@ -259,6 +269,20 @@ async fn status<A: Apply + Send + 'static>(State(app): Ctx<A>, _: Admin) -> Repl
 
 async fn interfaces<A: Apply + Send + 'static>(State(app): Ctx<A>, _: Admin) -> Reply {
     blocking(&app, |_| ok(system::adapters().map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?)).await
+}
+
+async fn traffic<A: Apply + Send + 'static>(State(app): Ctx<A>, _: Admin, filter: Result<Query<Filter>, QueryRejection>) -> Reply {
+    let Query(f) = filter.map_err(|e| ApiError::new(e.status(), e.body_text()))?;
+    blocking(&app, move |app| ok(logs::search(&app.logs, &f).map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?)).await
+}
+
+/// Sessions per rule since boot, by rule id.
+async fn hits<A: Apply + Send + 'static>(State(app): Ctx<A>, _: Admin) -> Reply {
+    blocking(&app, |_| {
+        let all = system::hits().map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        ok(all.iter().filter_map(|(k, n)| Some((k.strip_prefix("rule_")?, n))).collect::<HashMap<_, _>>())
+    })
+    .await
 }
 
 fn etag(c: &Config) -> Result<String, ApiError> {
@@ -555,10 +579,12 @@ mod tests {
         let mut a = Accounts::open(&dir.path().join("state.db")).unwrap();
         a.set("root", "superuser", Some(PW)).unwrap();
         a.set("view", "readonly", Some(PW)).unwrap();
-        let app = router(Arc::new(App { store: store.into(), accounts: a.into() }));
+        let app = router(Arc::new(App { store: store.into(), accounts: a.into(), logs: dir.path().join("none.db") }));
 
         let nobody = Client { app: app.clone(), cookie: format!("{COOKIE}=guess") };
-        for p in ["me", "status", "candidate", "candidate/diff", "versions", "versions/1", "admins", "audit", "interfaces"] {
+        for p in
+            ["me", "status", "candidate", "candidate/diff", "versions", "versions/1", "admins", "audit", "interfaces", "traffic", "hits"]
+        {
             nobody.expect(401, "GET", p, Value::Null).await;
         }
         let root = Client::login(&app, "root").await;

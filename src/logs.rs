@@ -1,0 +1,571 @@
+//! Traffic log: one row for each session that a rule logs.
+//!
+//! The kernel reports a session when its first packet meets a rule (NFLOG) and
+//! when it ends (conntrack). Both carry the conntrack id, which joins them.
+
+use crate::{model::*, nft::LOG_GROUP, store::now};
+use netlink_sys::{Socket, SocketAddr, protocols::NETLINK_NETFILTER};
+use rusqlite::{Connection, OpenFlags, params, params_from_iter, types::Value as Sql};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::HashMap,
+    fs, io,
+    net::Ipv4Addr,
+    path::Path,
+    sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel},
+    thread,
+    time::Duration,
+};
+
+/// The oldest sessions are deleted when the database gets larger.
+const MAX_BYTES: u64 = 2 << 30;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Tuple {
+    src: u32,
+    dst: u32,
+    proto: u8,
+    sport: u16,
+    dport: u16,
+}
+
+/// A conntrack entry. `reply` shows the addresses after translation.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Flow {
+    id: u32,
+    orig: Tuple,
+    reply: Tuple,
+    sent: u64,
+    received: u64,
+}
+
+#[derive(Debug, PartialEq)]
+enum Event {
+    Start { prefix: String, input: u32, output: u32, flow: Flow },
+    End(Flow),
+}
+
+// ---- Kernel messages: length-prefixed records, padded to 4 bytes ----
+
+const ULOG_PACKET: u16 = 0x400;
+const ULOG_CONFIG: u16 = 0x401;
+const CT_DELETE: u16 = 0x102;
+const ERROR: u16 = 2;
+const CONNTRACK_DESTROY_GROUP: u32 = 3;
+
+fn num<const N: usize>(b: &[u8]) -> Option<[u8; N]> {
+    b.get(..N)?.try_into().ok()
+}
+fn be16(b: &[u8]) -> u16 {
+    num(b).map_or(0, u16::from_be_bytes)
+}
+fn be32(b: &[u8]) -> u32 {
+    num(b).map_or(0, u32::from_be_bytes)
+}
+fn be64(b: &[u8]) -> u64 {
+    num(b).map_or(0, u64::from_be_bytes)
+}
+
+/// Splits off one record of `len` bytes and its padding.
+fn take<'a>(b: &mut &'a [u8], len: usize, header: usize) -> Option<&'a [u8]> {
+    let all: &'a [u8] = b;
+    let body = all.get(header..len)?;
+    *b = all.get(len.next_multiple_of(4)..).unwrap_or_default();
+    Some(body)
+}
+
+fn messages(mut b: &[u8]) -> impl Iterator<Item = (u16, &[u8])> {
+    std::iter::from_fn(move || {
+        let len = u32::from_ne_bytes(num(b)?) as usize;
+        let kind = u16::from_ne_bytes(num(b.get(4..)?)?);
+        Some((kind, take(&mut b, len, 16)?))
+    })
+}
+
+fn attributes(mut b: &[u8]) -> impl Iterator<Item = (u16, &[u8])> {
+    std::iter::from_fn(move || {
+        let len = u16::from_ne_bytes(num(b)?) as usize;
+        let kind = u16::from_ne_bytes(num(b.get(2..)?)?) & 0x3fff;
+        Some((kind, take(&mut b, len, 4)?))
+    })
+}
+
+fn tuple(b: &[u8]) -> Tuple {
+    let mut t = Tuple::default();
+    for (group, body) in attributes(b) {
+        for (kind, v) in attributes(body) {
+            match (group, kind) {
+                (1, 1) => t.src = be32(v),
+                (1, 2) => t.dst = be32(v),
+                (2, 1) => t.proto = v.first().copied().unwrap_or(0),
+                (2, 2) => t.sport = be16(v),
+                (2, 3) => t.dport = be16(v),
+                _ => {}
+            }
+        }
+    }
+    t
+}
+
+fn flow(b: &[u8]) -> Flow {
+    let mut f = Flow::default();
+    let bytes = |b| attributes(b).find(|(k, _)| *k == 2).map_or(0, |(_, v)| be64(v));
+    for (kind, v) in attributes(b) {
+        match kind {
+            1 => f.orig = tuple(v),
+            2 => f.reply = tuple(v),
+            9 => f.sent = bytes(v),
+            10 => f.received = bytes(v),
+            12 => f.id = be32(v),
+            _ => {}
+        }
+    }
+    f
+}
+
+fn event(kind: u16, body: &[u8]) -> Option<Event> {
+    let body = body.get(4..)?; // address family, version, group
+    match kind {
+        CT_DELETE => Some(Event::End(flow(body))),
+        ULOG_PACKET => {
+            let (mut prefix, mut input, mut output, mut ct) = (String::new(), 0, 0, Flow::default());
+            for (kind, v) in attributes(body) {
+                match kind {
+                    4 => input = be32(v),
+                    5 => output = be32(v),
+                    10 => prefix = String::from_utf8_lossy(v).trim_end_matches('\0').into(),
+                    18 => ct = flow(v),
+                    _ => {}
+                }
+            }
+            Some(Event::Start { prefix, input, output, flow: ct })
+        }
+        _ => None,
+    }
+}
+
+// ---- Sockets ----
+
+fn open_socket() -> io::Result<Socket> {
+    let mut s = Socket::new(NETLINK_NETFILTER)?;
+    s.bind_auto()?;
+    s.set_rx_buf_sz(8 << 20)?;
+    Ok(s)
+}
+
+fn session_ends() -> io::Result<Socket> {
+    let s = open_socket()?;
+    s.add_membership(CONNTRACK_DESTROY_GROUP)?;
+    Ok(s)
+}
+
+fn session_starts() -> io::Result<Socket> {
+    let s = open_socket()?;
+    // Take the group, no packet contents, deliver after 0.1 s at the latest,
+    // and add the conntrack entry.
+    for (kind, value) in [(1u16, &[1u8][..]), (2, &[0, 0, 0, 0, 1, 0]), (4, &[0, 0, 0, 10]), (6, &[0, 4])] {
+        let mut m = vec![0; 4];
+        m.extend(ULOG_CONFIG.to_ne_bytes());
+        m.extend(5u16.to_ne_bytes()); // request, acknowledge
+        m.extend([0; 8]);
+        m.extend([2, 0]); // IPv4
+        m.extend(LOG_GROUP.to_be_bytes());
+        m.extend((4 + value.len() as u16).to_ne_bytes());
+        m.extend(kind.to_ne_bytes());
+        m.extend(value);
+        m.resize(m.len().next_multiple_of(4), 0);
+        let len = m.len() as u32;
+        m[..4].copy_from_slice(&len.to_ne_bytes());
+        s.send_to(&m, &SocketAddr::new(0, 0), 0)?;
+        // Packets of the group may arrive before the answer.
+        let error = loop {
+            let (reply, _) = s.recv_from_full()?;
+            if let Some((_, body)) = messages(&reply).find(|(k, _)| *k == ERROR) {
+                break num(body).map_or(0, i32::from_ne_bytes);
+            }
+        };
+        if error != 0 {
+            return Err(io::Error::from_raw_os_error(-error));
+        }
+    }
+    Ok(s)
+}
+
+/// Reads events for ever, and opens the socket again after an error.
+fn read_events(name: &str, open: fn() -> io::Result<Socket>, to: &SyncSender<Event>) {
+    loop {
+        let result = open().and_then(|s| {
+            loop {
+                match s.recv_from_full() {
+                    Ok((b, _)) => {
+                        for e in messages(&b).filter_map(|(k, body)| event(k, body)) {
+                            if to.send(e).is_err() {
+                                return Ok(());
+                            }
+                        }
+                    }
+                    // The kernel had more events than fit. They are lost, the
+                    // socket still works.
+                    Err(e) if e.raw_os_error() == Some(105) => eprintln!("traffic log: some {name} were lost"),
+                    Err(e) => return Err(e),
+                }
+            }
+        });
+        match result {
+            Ok(()) => return,
+            Err(e) => eprintln!("traffic log: reading {name}: {e}"),
+        }
+        thread::sleep(Duration::from_secs(5));
+    }
+}
+
+// ---- Database ----
+
+/// Names at the time of a session, since rules and zones can change later.
+#[derive(Default)]
+pub struct Names {
+    rules: HashMap<String, String>,
+    zones: HashMap<String, String>,
+}
+
+impl Names {
+    pub fn new(c: &Config) -> Self {
+        let zone = |id: &Id| c.zones.iter().find(|z| z.id == *id).map(|z| z.name.to_string());
+        Names {
+            rules: c.policy.iter().map(|r| (r.id.to_string(), r.name.to_string())).collect(),
+            zones: c.interfaces.iter().filter_map(|i| Some((i.name.to_string(), zone(i.zone.as_ref()?)?))).collect(),
+        }
+    }
+}
+
+fn open(path: &Path) -> rusqlite::Result<Connection> {
+    let db = Connection::open(path)?;
+    // ct is the conntrack id while a session is open, then 0. Addresses are
+    // numbers, so networks can be searched as ranges.
+    db.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = NORMAL;
+         CREATE TABLE IF NOT EXISTS boot (id TEXT NOT NULL) STRICT;
+         CREATE TABLE IF NOT EXISTS session (
+             id INTEGER PRIMARY KEY, ct INTEGER NOT NULL, start INTEGER NOT NULL, end INTEGER,
+             action TEXT NOT NULL, rule TEXT NOT NULL, from_zone TEXT NOT NULL, to_zone TEXT NOT NULL,
+             proto INTEGER NOT NULL, src INTEGER NOT NULL, sport INTEGER NOT NULL, dst INTEGER NOT NULL, dport INTEGER NOT NULL,
+             nat_src INTEGER, nat_sport INTEGER, nat_dst INTEGER, nat_dport INTEGER,
+             sent INTEGER NOT NULL DEFAULT 0, received INTEGER NOT NULL DEFAULT 0) STRICT;
+         CREATE INDEX IF NOT EXISTS open_session ON session (ct) WHERE ct <> 0;",
+    )?;
+    // Sessions do not survive a reboot, and their ids are used again.
+    let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap_or_default();
+    if db.query_row("SELECT count(*) FROM boot WHERE id = ?1", [&boot], |r| r.get::<_, u32>(0))? == 0 {
+        db.execute_batch("UPDATE session SET ct = 0 WHERE ct <> 0; DELETE FROM boot;")?;
+        db.execute("INSERT INTO boot VALUES (?1)", [&boot])?;
+    }
+    Ok(db)
+}
+
+/// Interface names by kernel index.
+fn interfaces() -> HashMap<u32, String> {
+    let index = |e: &fs::DirEntry| fs::read_to_string(e.path().join("ifindex")).ok()?.trim().parse().ok();
+    let list = fs::read_dir("/sys/class/net").into_iter().flatten().flatten();
+    list.filter_map(|e| Some((index(&e)?, e.file_name().to_string_lossy().into_owned()))).collect()
+}
+
+/// Source and destination after translation, where they differ.
+fn translated(f: &Flow) -> [Option<u32>; 4] {
+    let pair = |new: (u32, u16), old: (u32, u16)| if new == old || new.0 == 0 { [None, None] } else { [Some(new.0), Some(new.1.into())] };
+    let [a, b] = pair((f.reply.dst, f.reply.dport), (f.orig.src, f.orig.sport));
+    let [c, d] = pair((f.reply.src, f.reply.sport), (f.orig.dst, f.orig.dport));
+    [a, b, c, d]
+}
+
+fn write(db: &mut Connection, events: &[Event], names: &Names, nics: &HashMap<u32, String>) -> rusqlite::Result<()> {
+    let time = now();
+    let t = db.transaction()?;
+    {
+        let mut start = t.prepare_cached(
+            "INSERT INTO session (ct, start, end, action, rule, from_zone, to_zone, proto, src, sport, dst, dport, nat_src, nat_sport, nat_dst, nat_dport)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+        )?;
+        let mut end = t.prepare_cached(
+            "UPDATE session SET ct = 0, end = ?2, sent = ?3, received = ?4, nat_src = ?5, nat_sport = ?6, nat_dst = ?7, nat_dport = ?8
+             WHERE ct = ?1 AND src = ?9 AND sport = ?10",
+        )?;
+        for e in events {
+            match e {
+                Event::Start { prefix, input, output, flow: f } => {
+                    let (action, id) = prefix.split_once(':').unwrap_or((prefix, ""));
+                    let rule = names.rules.get(id).map_or(id, String::as_str);
+                    let zone = |n: &u32| nics.get(n).map_or("", |nic| names.zones.get(nic).unwrap_or(nic));
+                    let (o, [a, b, c, d]) = (&f.orig, translated(f));
+                    let open = action == "allow";
+                    let (ct, ended) = if open { (f.id, None) } else { (0, Some(time)) };
+                    start.execute(params![
+                        ct,
+                        time,
+                        ended,
+                        action,
+                        rule,
+                        zone(input),
+                        zone(output),
+                        o.proto,
+                        o.src,
+                        o.sport,
+                        o.dst,
+                        o.dport,
+                        a,
+                        b,
+                        c,
+                        d
+                    ])?;
+                }
+                Event::End(f) if f.id != 0 => {
+                    let [a, b, c, d] = translated(f);
+                    end.execute(params![f.id, time, f.sent, f.received, a, b, c, d, f.orig.src, f.orig.sport])?;
+                }
+                Event::End(_) => {}
+            }
+        }
+    }
+    t.commit()
+}
+
+/// Deletes the oldest twentieth when the database is too large. The file keeps
+/// its size and the space is used again.
+fn prune(db: &Connection, max: u64) -> rusqlite::Result<()> {
+    let used = "SELECT (page_count - freelist_count) * page_size FROM pragma_page_count, pragma_freelist_count, pragma_page_size";
+    if db.query_row(used, [], |r| r.get::<_, u64>(0))? > max {
+        db.execute("DELETE FROM session WHERE id <= (SELECT min(id) + (max(id) - min(id)) / 20 FROM session)", [])?;
+    }
+    Ok(())
+}
+
+/// Collects sessions in the background. `names` returns new names after a commit.
+pub fn collect(path: &Path, names: impl FnMut() -> Option<Names> + Send + 'static) -> rusqlite::Result<()> {
+    let db = open(path)?;
+    let (tx, rx) = sync_channel(100_000);
+    let ends = tx.clone();
+    thread::spawn(move || read_events("session starts", session_starts, &tx));
+    thread::spawn(move || read_events("session ends", session_ends, &ends));
+    thread::spawn(move || write_events(db, &rx, names));
+    Ok(())
+}
+
+fn write_events(mut db: Connection, from: &Receiver<Event>, mut new_names: impl FnMut() -> Option<Names>) {
+    let mut names = Names::default();
+    loop {
+        let first = match from.recv_timeout(Duration::from_secs(1)) {
+            Ok(e) => e,
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => return,
+        };
+        // Many sessions share one write to disk.
+        thread::sleep(Duration::from_millis(300));
+        let batch: Vec<_> = std::iter::once(first).chain(from.try_iter().take(50_000)).collect();
+        names = new_names().unwrap_or(names);
+        if let Err(e) = write(&mut db, &batch, &names, &interfaces()).and_then(|()| prune(&db, MAX_BYTES)) {
+            eprintln!("traffic log: {} events were not saved: {e}", batch.len());
+        }
+    }
+}
+
+// ---- Search ----
+
+/// Every given field must match.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Filter {
+    /// Address or network, before or after translation.
+    pub source: Option<String>,
+    pub destination: Option<String>,
+    /// Destination port.
+    pub port: Option<u16>,
+    pub protocol: Option<String>,
+    pub action: Option<String>,
+    pub rule: Option<String>,
+    pub from: Option<String>,
+    pub to: Option<String>,
+    /// Seconds since 1970.
+    pub since: Option<u64>,
+    pub until: Option<u64>,
+    /// Only sessions older than this id, for the next page.
+    pub before: Option<u64>,
+    pub limit: Option<u32>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Session {
+    pub id: u64,
+    pub start: u64,
+    /// Missing while the session is open.
+    pub end: Option<u64>,
+    pub open: bool,
+    pub action: String,
+    pub rule: String,
+    pub from: String,
+    pub to: String,
+    pub protocol: String,
+    pub source: Ipv4Addr,
+    pub source_port: u16,
+    pub destination: Ipv4Addr,
+    pub destination_port: u16,
+    pub nat_source: Option<Ipv4Addr>,
+    pub nat_source_port: Option<u16>,
+    pub nat_destination: Option<Ipv4Addr>,
+    pub nat_destination_port: Option<u16>,
+    pub sent: u64,
+    pub received: u64,
+}
+
+const PROTOCOLS: [(u8, &str); 4] = [(1, "icmp"), (6, "tcp"), (17, "udp"), (47, "gre")];
+
+fn condition(f: &Filter) -> Result<(String, Vec<Sql>), String> {
+    let (mut sql, mut values) = (vec!["1".to_string()], Vec::<Sql>::new());
+    for (col, text) in [("src", &f.source), ("dst", &f.destination)] {
+        let Some(text) = text else { continue };
+        let net: Cidr = if text.contains('/') { text.parse() } else { format!("{text}/32").parse() }?;
+        let range = net.range();
+        values.extend([range.first, range.last].map(|a| Sql::from(i64::from(u32::from(a)))));
+        let n = values.len();
+        sql.push(format!("({col} BETWEEN ?{0} AND ?{1} OR nat_{col} BETWEEN ?{0} AND ?{1})", n - 1, n));
+    }
+    let proto = match f.protocol.as_deref() {
+        None => None,
+        Some(p) => {
+            let known = PROTOCOLS.iter().find(|(_, n)| n.eq_ignore_ascii_case(p)).map(|(k, _)| *k);
+            Some(known.or_else(|| p.parse().ok()).ok_or_else(|| format!("{p:?} is not a protocol"))?)
+        }
+    };
+    let number = |n: u64| Sql::from(i64::try_from(n).unwrap_or(i64::MAX));
+    for (test, v) in [
+        ("dport =", f.port.map(|p| number(p.into()))),
+        ("proto =", proto.map(|p| number(p.into()))),
+        ("action =", f.action.clone().map(Sql::from)),
+        ("rule =", f.rule.clone().map(Sql::from)),
+        ("from_zone =", f.from.clone().map(Sql::from)),
+        ("to_zone =", f.to.clone().map(Sql::from)),
+        ("start >=", f.since.map(number)),
+        ("start <=", f.until.map(number)),
+        ("id <", f.before.map(number)),
+    ] {
+        if let Some(v) = v {
+            values.push(v);
+            sql.push(format!("{test} ?{}", values.len()));
+        }
+    }
+    Ok((sql.join(" AND "), values))
+}
+
+/// The newest sessions first.
+pub fn search(path: &Path, f: &Filter) -> Result<Vec<Session>, String> {
+    let (condition, values) = condition(f)?;
+    let read = || {
+        let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+        db.busy_timeout(Duration::from_secs(5))?;
+        let mut q = db.prepare(&format!(
+            "SELECT id, start, end, ct <> 0, action, rule, from_zone, to_zone, proto, src, sport, dst, dport,
+                    nat_src, nat_sport, nat_dst, nat_dport, sent, received
+             FROM session WHERE {condition} ORDER BY id DESC LIMIT {}",
+            f.limit.unwrap_or(100).min(1000)
+        ))?;
+        let rows = q.query_map(params_from_iter(values), |r| {
+            let ip = |n| Ok::<_, rusqlite::Error>(r.get::<_, Option<u32>>(n)?.map(Ipv4Addr::from));
+            let proto: u8 = r.get(8)?;
+            Ok(Session {
+                id: r.get(0)?,
+                start: r.get(1)?,
+                end: r.get(2)?,
+                open: r.get(3)?,
+                action: r.get(4)?,
+                rule: r.get(5)?,
+                from: r.get(6)?,
+                to: r.get(7)?,
+                protocol: PROTOCOLS.iter().find(|(k, _)| *k == proto).map_or(proto.to_string(), |(_, n)| n.to_string()),
+                source: r.get::<_, u32>(9)?.into(),
+                source_port: r.get(10)?,
+                destination: r.get::<_, u32>(11)?.into(),
+                destination_port: r.get(12)?,
+                nat_source: ip(13)?,
+                nat_source_port: r.get(14)?,
+                nat_destination: ip(15)?,
+                nat_destination_port: r.get(16)?,
+                sent: r.get(17)?,
+                received: r.get(18)?,
+            })
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+    };
+    read().map_err(|e| format!("traffic log: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ip(s: &str) -> u32 {
+        s.parse::<Ipv4Addr>().unwrap().into()
+    }
+
+    fn start(prefix: &str, id: u32, src: &str) -> Event {
+        let orig = Tuple { src: ip(src), dst: ip("192.0.2.1"), proto: 6, sport: 1000, dport: 443 };
+        let reply = Tuple { src: orig.dst, dst: orig.src, proto: 6, sport: 443, dport: 1000 };
+        Event::Start { prefix: prefix.into(), input: 0, output: 0, flow: Flow { id, orig, reply, ..Flow::default() } }
+    }
+
+    fn end(e: &Event) -> Event {
+        let Event::Start { flow, .. } = e else { panic!() };
+        let mut f = Flow { sent: 10, received: u64::from(u32::MAX) + 1, ..*flow };
+        f.reply.dst = ip("198.51.100.7");
+        Event::End(f)
+    }
+
+    #[test]
+    fn sessions_and_search() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("logs.db");
+        let mut db = open(&path).unwrap();
+        let names = Names { rules: [("r1".into(), "Web".into())].into(), ..Names::default() };
+        let events = [start("allow:r1", 7, "10.0.0.5"), start("deny:default", 8, "10.0.9.9"), start("allow:gone", 9, "10.1.0.1")];
+        write(&mut db, &events, &names, &HashMap::new()).unwrap();
+        write(&mut db, &[end(&events[0]), end(&events[1])], &names, &HashMap::new()).unwrap();
+
+        let find = |f: Filter| search(&path, &f).unwrap().into_iter().map(|s| s.rule).collect::<Vec<_>>();
+        let some = |s: &str| Some(s.to_string());
+        assert_eq!(find(Filter::default()), ["gone", "default", "Web"]);
+        assert_eq!(find(Filter { source: some("10.0.0.0/16"), ..Filter::default() }), ["default", "Web"]);
+        assert_eq!(find(Filter { source: some("198.51.100.7"), ..Filter::default() }), ["Web"], "translated address");
+        assert_eq!(find(Filter { source: some("0.0.0.0/0"), port: Some(443), limit: Some(1), ..Filter::default() }), ["gone"]);
+        assert_eq!(find(Filter { action: some("deny"), protocol: some("TCP"), ..Filter::default() }), ["default"]);
+        assert_eq!(find(Filter { before: Some(2), ..Filter::default() }), ["Web"]);
+        assert!(find(Filter { port: Some(1), ..Filter::default() }).is_empty());
+        assert!(search(&path, &Filter { source: some("x"), ..Filter::default() }).is_err());
+
+        let all = search(&path, &Filter::default()).unwrap();
+        assert_eq!((all[2].open, all[2].sent, all[2].received), (false, 10, u64::from(u32::MAX) + 1));
+        assert_eq!((all[0].open, all[0].end), (true, None));
+        assert!(all[1].end.is_some(), "a blocked session is over at once");
+    }
+
+    #[test]
+    fn oldest_go_first() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("logs.db");
+        let mut db = open(&path).unwrap();
+        let events: Vec<_> = (0..1000).map(|_| start("deny:default", 1, "10.0.0.1")).collect();
+        write(&mut db, &events, &Names::default(), &HashMap::new()).unwrap();
+        prune(&db, u64::MAX).unwrap();
+        let count = |db: &Connection| db.query_row("SELECT count(*), min(id) FROM session", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!(count(&db), (1000, 1));
+        prune(&db, 1).unwrap();
+        assert_eq!(count(&db), (950, 51));
+    }
+
+    #[test]
+    fn damaged_messages_end_quietly() {
+        for b in [&[][..], &[1], &[0; 16], &[255; 40], &[20, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 1]] {
+            for (k, body) in messages(b) {
+                event(k, body);
+            }
+        }
+        assert_eq!(messages(&[0; 16]).count(), 0, "no endless loop");
+    }
+}

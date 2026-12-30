@@ -61,7 +61,7 @@ in
     services.timesyncd.enable = false;
     systemd.network.wait-online.enable = false;
 
-    boot.kernelModules = [ "nf_conntrack" "nf_flow_table" "nfnetlink_log" ];
+    boot.kernelModules = [ "nf_conntrack" "nf_flow_table" "nfnetlink_log" "nf_conntrack_netlink" ];
     boot.kernel.sysctl = {
       "net.ipv4.ip_forward" = true;
       "net.ipv4.conf.all.rp_filter" = 1;
@@ -75,6 +75,8 @@ in
       "net.ipv4.conf.all.arp_ignore" = 1;
       "net.ipv4.conf.all.arp_announce" = 2;
       "net.ipv4.tcp_syncookies" = true;
+      # Bytes per session, for the traffic log.
+      "net.netfilter.nf_conntrack_acct" = true;
       "net.netfilter.nf_conntrack_max" = 262144;
       # Never adopt connections whose start was not seen.
       "net.netfilter.nf_conntrack_tcp_loose" = false;

@@ -5,6 +5,7 @@ pub mod accounts;
 pub mod api;
 pub mod diff;
 pub mod first_boot;
+pub mod logs;
 pub mod model;
 pub mod nft;
 pub mod store;

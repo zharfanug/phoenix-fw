@@ -11,7 +11,7 @@ use crate::{
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fmt::Write,
     fs, io,
     os::unix::fs::PermissionsExt,
@@ -72,6 +72,14 @@ fn run(cmd: &str, args: &[&str]) -> Result<String, String> {
     // Some tools report errors on standard output.
     let text = [out.stderr, out.stdout].concat();
     Err(format!("{cmd}: {}", String::from_utf8_lossy(&text).trim()))
+}
+
+/// Sessions counted by each rule since boot, by counter name.
+pub fn hits() -> Result<HashMap<String, u64>, String> {
+    let v: Value =
+        serde_json::from_str(&run("nft", &["-j", "list", "counters", "table", "ip", "phoenix"])?).map_err(|e| format!("nft: {e}"))?;
+    let counters = v["nftables"].as_array().into_iter().flatten().map(|x| &x["counter"]);
+    Ok(counters.filter_map(|c| Some((c["name"].as_str()?.into(), c["packets"].as_u64()?))).collect())
 }
 
 impl System {
@@ -160,7 +168,7 @@ impl Apply for System {
     /// The rules go first, so nothing new is ever reachable without them.
     fn apply(&mut self, c: &Config) -> Result<(), String> {
         let io = |e: io::Error| format!("write service files: {e}");
-        let live = Live { missing: Self::missing(c)?, ..Live::default() };
+        let live = Live { missing: Self::missing(c)?, hits: hits().unwrap_or_default(), ..Live::default() };
         let files = self.files(c, &live);
         fs::create_dir_all(&self.network).map_err(io)?;
 

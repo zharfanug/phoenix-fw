@@ -176,9 +176,10 @@ export const sections: Record<string, Section> = {
   },
 };
 
-export const tabs = ["Policies", "Objects", "Network", "Device"];
+export const tabs = ["Monitor", "Policies", "Objects", "Network", "Device"];
 /** Pages that are not part of the candidate. */
 export const otherPages: Record<string, { tab: string; title: string; superuser?: boolean }> = {
+  traffic: { tab: "Monitor", title: "Traffic" },
   versions: { tab: "Device", title: "Versions" },
   admins: { tab: "Device", title: "Administrators", superuser: true },
   audit: { tab: "Device", title: "Audit log", superuser: true },

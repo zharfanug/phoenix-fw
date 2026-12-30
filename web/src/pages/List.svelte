@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { errorText } from "../lib/api";
+  import { call, errorText } from "../lib/api";
   import Dialog from "../lib/Dialog.svelte";
   import Fields from "../lib/Fields.svelte";
   import { cell, fromForm, itemName, newId, sections, toForm } from "../lib/sections";
@@ -16,6 +16,8 @@
   let editing = $state<number | null>(null);
   let deleting = $state<number | null>(null);
   let error = $state("");
+  // Asks again after each commit.
+  const hits = $derived(page === "policy" ? (void session.status.running, call<Record<string, number>>("GET", "hits").then((r) => r.data)) : null);
 
   function edit(index: number) {
     form = toForm(section.fields, index < 0 ? section.fresh! : items[index]!);
@@ -57,6 +59,7 @@
         <tr>
           {#if section.ordered}<th>#</th>{/if}
           {#each columns as f (f.key)}<th>{f.label}</th>{/each}
+          {#if hits}<th title="Since the firewall started">Sessions</th>{/if}
           {#if editable}<th><span class="hidden">Actions</span></th>{/if}
         </tr>
       </thead>
@@ -65,6 +68,7 @@
           <tr class={{ off: item.disabled }} title={item.comment}>
             {#if section.ordered}<td class="dim">{i + 1}</td>{/if}
             {#each columns as f (f.key)}<td class={f.key === "action" ? item.action : ""}>{cell(f, item)}</td>{/each}
+            {#if hits}<td class="dim">{#await hits then h}{(h[item.id] ?? 0).toLocaleString()}{:catch}?{/await}</td>{/if}
             {#if editable}
               <td class="actions">
                 {#if section.ordered}

@@ -117,6 +117,19 @@
         client.fail(fetch(81))
         client.fail("curl -sk --max-time 3 https://10.1.0.1/")
 
+    with subtest("traffic log"):
+        def logged(query):
+            return api("GET", f"traffic?{query}")[0]
+
+        allowed = logged("action=allow&port=80")
+        assert allowed and allowed[0]["rule"] == "Web" and allowed[0]["from"] == "LAN" and allowed[0]["to"] == "WAN", allowed
+        assert logged("port=81&source=10.1.0.0/24")[0]["action"] == "deny"
+        assert api("GET", "hits")[0]["web"] >= 1
+        firewall.succeed("conntrack -D -p tcp --dport 80")
+        firewall.sleep(2)
+        ended = logged("action=allow&port=80")[0]
+        assert ended["nat_source"] == "198.51.100.1" and ended["received"] > 0 and not ended["open"], ended
+
     with subtest("unconfirmed commit is undone"):
         def lock_out(c):
             c["policy"][0]["action"] = "deny"

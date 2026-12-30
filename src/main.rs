@@ -7,6 +7,7 @@ use phoenixd::{
     accounts::{self, Accounts, MIN_PASSWORD},
     api::{self, App},
     first_boot::Settings,
+    logs::{self, Names},
     model::Config,
     nft::{self, Live},
     store::{Store, now},
@@ -61,7 +62,20 @@ async fn serve() -> Res {
 
     show_issue(data);
 
-    let app = Arc::new(App { store: store.into(), accounts: accounts.into() });
+    let app = Arc::new(App { store: store.into(), accounts: accounts.into(), logs: data.join("logs.db") });
+    let (names, mut seen) = (app.clone(), 0);
+    let new_names = move || {
+        // A commit holds the lock for a while. The next batch asks again.
+        let store = names.store.try_lock().ok()?;
+        let running = store.state().running;
+        let c = (running != seen).then(|| store.running().ok())??;
+        seen = running;
+        Some(Names::new(&c))
+    };
+    // A damaged log must not stop the firewall.
+    if let Err(e) = logs::collect(&app.logs, new_names) {
+        eprintln!("the traffic log is off: {e}");
+    }
     let timer = app.clone();
     std::thread::spawn(move || {
         loop {

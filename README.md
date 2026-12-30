@@ -9,6 +9,7 @@ Status: early development, not ready for production.
 - DHCP and DNS servers, time synchronisation
 - Edit a candidate, compare, commit. A commit can undo itself unless confirmed
 - Every version is kept and can be loaded, downloaded and restored
+- Traffic log with search, session count per rule
 - Web interface and REST API, administrators with roles, API tokens, audit log
 
 ## Build

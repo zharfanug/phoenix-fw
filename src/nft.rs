@@ -18,6 +18,8 @@ pub const LOG_GROUP: u16 = 1;
 pub struct Live {
     /// Current addresses of MAC objects, by object id.
     pub members: HashMap<Id, BTreeSet<Ipv4Addr>>,
+    /// Sessions counted so far, by counter name. A commit keeps them.
+    pub hits: HashMap<String, u64>,
     /// Adapters missing from this machine. The fast path cannot name them, and
     /// one missing adapter must not stop every rule from loading.
     pub missing: HashSet<Nic>,
@@ -40,13 +42,13 @@ pub fn render(c: &Config, live: &Live) -> String {
             line(&mut o, format_args!("set {} {{ type ipv4_addr;{now} }}", dynamic_set(&a.id)));
         }
     }
-    for x in &c.policy {
-        line(&mut o, format_args!("counter rule_{} {{}}", x.id));
+    for name in c.policy.iter().map(|x| format!("rule_{}", x.id)).chain(["default_deny".into()]) {
+        let n = live.hits.get(&name).unwrap_or(&0);
+        line(&mut o, format_args!("counter {name} {{ packets {n} bytes 0 }}"));
     }
-    line(&mut o, format_args!("counter default_deny {{}}"));
     let fast: Vec<_> = c.interfaces.iter().filter(|i| i.zone.is_some() && !live.missing.contains(&i.name)).map(|i| &i.name).collect();
     if !fast.is_empty() {
-        line(&mut o, format_args!("flowtable fast {{ hook ingress priority filter; devices = {}; }}", nics(&fast)));
+        line(&mut o, format_args!("flowtable fast {{ hook ingress priority filter; devices = {}; counter; }}", nics(&fast)));
     }
     r.input(&mut o);
     r.forward(&mut o, !fast.is_empty());

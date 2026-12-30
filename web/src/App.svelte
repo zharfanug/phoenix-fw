@@ -9,6 +9,7 @@
   import List from "./pages/List.svelte";
   import Login from "./pages/Login.svelte";
   import Password from "./pages/Password.svelte";
+  import Traffic from "./pages/Traffic.svelte";
   import Versions from "./pages/Versions.svelte";
 
   const all = { ...sections, ...otherPages };
@@ -79,7 +80,8 @@
     <main>
       {#if error}<p class="error" role="alert">{error}</p>{/if}
       {#key page}
-        {#if page === "versions"}<Versions />
+        {#if page === "traffic"}<Traffic />
+        {:else if page === "versions"}<Versions />
         {:else if page === "admins"}<Admins />
         {:else if page === "audit"}<Audit />
         {:else if page === "dns" || page === "device"}<Form {page} />
