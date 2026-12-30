@@ -1,6 +1,6 @@
 //! Local administrators and the audit log, in `state.db`.
 
-use crate::store::now;
+use crate::{directory, model::Config, store::now, totp};
 use argon2::{
     Argon2,
     password_hash::{PasswordHasher, PasswordVerifier, phc::PasswordHash},
@@ -11,6 +11,9 @@ use sha2::{Digest, Sha256};
 use std::{collections::HashMap, path::Path};
 
 const IDLE_SECONDS: u64 = 30 * 60;
+/// The directory is asked again after this time, so people who left there
+/// also leave here.
+const DIRECTORY_SECONDS: u64 = 8 * 3600;
 const MAX_FAILS: u32 = 5;
 const LOCK_SECONDS: u64 = 60;
 pub const MIN_PASSWORD: usize = 12;
@@ -20,6 +23,9 @@ pub enum Error {
     /// Something the administrator can correct.
     Refused(String),
     WrongLogin,
+    /// The password was right, but the account also has a code.
+    CodeNeeded,
+    WrongCode,
     Locked,
     Database(String),
 }
@@ -35,6 +41,8 @@ impl std::fmt::Display for Error {
         f.write_str(match self {
             Error::Refused(s) => s,
             Error::WrongLogin => "wrong user name or password",
+            Error::CodeNeeded => "enter the code of your authenticator app",
+            Error::WrongCode => "wrong code",
             Error::Locked => "too many failed logins, try again in a minute",
             Error::Database(e) => e,
         })
@@ -60,16 +68,41 @@ pub struct AuditEntry {
     pub detail: String,
 }
 
+/// Someone whose password was right.
+#[derive(Debug, PartialEq)]
+pub enum User {
+    Local(String),
+    /// With the groups they are in.
+    Directory(String, Vec<String>),
+}
+
+impl User {
+    /// The colon keeps people from the directory apart from local ones.
+    pub fn account_name(&self) -> String {
+        match self {
+            User::Local(n) => n.clone(),
+            User::Directory(n, _) => format!("ldap:{n}"),
+        }
+    }
+}
+
 struct Session {
     user: String,
+    /// Only for people from the directory.
+    groups: Option<Vec<String>>,
+    /// Moves with each use.
     expires: u64,
+    /// Never moves.
+    ends: u64,
+    /// Codes being set up.
+    new_mfa: Option<[u8; 20]>,
 }
 
 pub struct Accounts {
     db: Connection,
     /// By token hash. Only in memory: a restart logs everyone out.
     sessions: HashMap<[u8; 32], Session>,
-    /// Failed logins by client address, with the time they are forgotten.
+    /// Failed logins by client address, and failed codes by account, with the time they are forgotten.
     fails: HashMap<String, (u32, u64)>,
 }
 
@@ -94,7 +127,11 @@ fn token_key(token: &str) -> [u8; 32] {
     Sha256::digest(token.as_bytes()).into()
 }
 
-fn check_name(name: &str) -> Result<()> {
+fn not_a_session() -> Error {
+    Error::Refused("only people have codes, tokens do not".into())
+}
+
+pub fn check_name(name: &str) -> Result<()> {
     let good = (1..=32).contains(&name.len())
         && name.starts_with(|c: char| c.is_ascii_lowercase())
         && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "._-".contains(c));
@@ -109,6 +146,8 @@ impl Accounts {
              PRAGMA synchronous = FULL;
              CREATE TABLE IF NOT EXISTS admin (name TEXT PRIMARY KEY, role TEXT NOT NULL, hash TEXT NOT NULL) STRICT;
              CREATE TABLE IF NOT EXISTS token (name TEXT PRIMARY KEY, role TEXT NOT NULL, hash BLOB NOT NULL UNIQUE) STRICT;
+             CREATE TABLE IF NOT EXISTS mfa (name TEXT PRIMARY KEY, secret BLOB NOT NULL, last INTEGER NOT NULL) STRICT;
+             CREATE TABLE IF NOT EXISTS secret (name TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
              CREATE TABLE IF NOT EXISTS audit (
                  id INTEGER PRIMARY KEY, time INTEGER NOT NULL, user TEXT NOT NULL,
                  source TEXT NOT NULL, action TEXT NOT NULL, detail TEXT NOT NULL) STRICT;",
@@ -193,18 +232,36 @@ impl Accounts {
         if self.db.execute("DELETE FROM admin WHERE name = ?1", [name])? == 0 {
             return Err(Error::Refused("there is no such administrator".into()));
         }
+        self.db.execute("DELETE FROM mfa WHERE name = ?1", [name])?;
         self.sessions.retain(|_, s| s.user != name);
         Ok(())
     }
 
-    /// Returns a session token. Takes as long for unknown names as for known
-    /// ones, so names cannot be guessed by timing.
-    pub fn login(&mut self, name: &str, password: &str, source: &str, now: u64) -> Result<String> {
+    pub fn is_local(&self, name: &str) -> Result<bool> {
+        Ok(self.get(name)?.is_some())
+    }
+
+    /// Counts one try, before it is made, so parallel guesses count too.
+    pub fn attempt(&mut self, key: &str, now: u64) -> Result<()> {
         self.fails.retain(|_, (_, until)| *until > now);
-        let count = self.fails.get(source).map_or(0, |f| f.0);
+        let count = self.fails.get(key).map_or(0, |f| f.0);
         if count >= MAX_FAILS {
             return Err(Error::Locked);
         }
+        self.fails.insert(key.into(), (count + 1, now + LOCK_SECONDS));
+        Ok(())
+    }
+
+    /// Takes one try back, because it was no wrong guess.
+    pub fn forgive(&mut self, key: &str) {
+        if let Some(f) = self.fails.get_mut(key) {
+            f.0 = f.0.saturating_sub(1);
+        }
+    }
+
+    /// Checks the password of a local administrator. Takes as long for unknown
+    /// names as for known ones, so names cannot be guessed by timing.
+    pub fn check_password(&self, name: &str, password: &str) -> Result<()> {
         let ok = match self.get(name)? {
             Some((_, h)) => matches(password, &h),
             None => {
@@ -212,27 +269,125 @@ impl Accounts {
                 false
             }
         };
-        if !ok {
-            self.fails.insert(source.into(), (count + 1, now + LOCK_SECONDS));
-            return Err(Error::WrongLogin);
+        if ok { Ok(()) } else { Err(Error::WrongLogin) }
+    }
+
+    /// The second half of a login, after the password was right: asks for the
+    /// code if there is one, and returns a session token.
+    pub fn finish_login(&mut self, user: &User, code: Option<&str>, source: &str, now: u64) -> Result<String> {
+        let name = user.account_name();
+        if self.has_mfa(&name)? {
+            match code.filter(|c| !c.trim().is_empty()) {
+                Some(c) => self.check_code(&name, c, now)?,
+                None => {
+                    self.forgive(source);
+                    return Err(Error::CodeNeeded);
+                }
+            }
         }
         self.fails.remove(source);
-        self.sessions.retain(|_, s| s.expires > now);
+        self.sessions.retain(|_, s| s.expires > now && s.ends > now);
+        let (groups, ends) = match user {
+            User::Local(_) => (None, u64::MAX),
+            User::Directory(_, groups) => (Some(groups.clone()), now + DIRECTORY_SECONDS),
+        };
         let token = random_text();
-        self.sessions.insert(token_key(&token), Session { user: name.into(), expires: now + IDLE_SECONDS });
+        self.sessions.insert(token_key(&token), Session { user: name, groups, expires: now + IDLE_SECONDS, ends, new_mfa: None });
         Ok(token)
     }
 
-    /// The administrator behind a token. Each use extends the session.
-    pub fn session(&mut self, token: &str, now: u64) -> Result<Option<Account>> {
-        let name = match self.sessions.get_mut(&token_key(token)) {
-            Some(s) if s.expires > now => {
+    /// The administrator behind a token. Each use extends the session. The role
+    /// of someone from the directory follows the current group list.
+    pub fn session(&mut self, token: &str, now: u64, c: &Config) -> Result<Option<Account>> {
+        let (name, groups) = match self.sessions.get_mut(&token_key(token)) {
+            Some(s) if s.expires > now && s.ends > now => {
                 s.expires = now + IDLE_SECONDS;
-                s.user.clone()
+                (s.user.clone(), s.groups.clone())
             }
             _ => return Ok(None),
         };
-        Ok(self.get(&name)?.map(|(role, _)| Account { name, role }))
+        let role = match groups {
+            None => self.get(&name)?.map(|(role, _)| role),
+            Some(_) if c.ldap.servers.is_empty() => None,
+            Some(g) => directory::role(&g, &c.ldap_groups),
+        };
+        Ok(role.map(|role| Account { name, role }))
+    }
+
+    fn mfa(&self, name: &str) -> Result<Option<(Vec<u8>, u64)>> {
+        let q = self.db.query_row("SELECT secret, last FROM mfa WHERE name = ?1", [name], |r| Ok((r.get(0)?, r.get(1)?)));
+        Ok(q.optional()?)
+    }
+
+    pub fn has_mfa(&self, name: &str) -> Result<bool> {
+        Ok(self.mfa(name)?.is_some())
+    }
+
+    /// Everyone who logs in with a code.
+    pub fn mfa_names(&self) -> Result<Vec<String>> {
+        let mut q = self.db.prepare("SELECT name FROM mfa ORDER BY name")?;
+        let rows = q.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Checks a code and marks it as used. Wrong ones count per account, so
+    /// guessing from many addresses does not help.
+    fn check_code(&mut self, name: &str, code: &str, now: u64) -> Result<()> {
+        let Some((secret, last)) = self.mfa(name)? else { return Err(Error::Refused("no code is set up".into())) };
+        let key = format!("code of {name}");
+        self.attempt(&key, now)?;
+        let step = totp::check(&secret, code, now, last).ok_or(Error::WrongCode)?;
+        self.db.execute("UPDATE mfa SET last = ?2 WHERE name = ?1", params![name, step])?;
+        self.fails.remove(&key);
+        Ok(())
+    }
+
+    /// Starts to set up codes. They count only after [`Self::confirm_mfa`].
+    pub fn new_mfa(&mut self, token: &str) -> Result<[u8; 20]> {
+        let Some(name) = self.sessions.get(&token_key(token)).map(|s| s.user.clone()) else { return Err(not_a_session()) };
+        if self.has_mfa(&name)? {
+            return Err(Error::Refused("codes are already on, turn them off first".into()));
+        }
+        let secret = totp::new_secret();
+        if let Some(s) = self.sessions.get_mut(&token_key(token)) {
+            s.new_mfa = Some(secret);
+        }
+        Ok(secret)
+    }
+
+    /// Turns codes on, once the app has shown a correct one.
+    pub fn confirm_mfa(&mut self, token: &str, code: &str, now: u64) -> Result<()> {
+        let s = self.sessions.get_mut(&token_key(token)).ok_or_else(not_a_session)?;
+        let secret = s.new_mfa.ok_or_else(|| Error::Refused("start the setup first".into()))?;
+        let step =
+            totp::check(&secret, code, now, 0).ok_or_else(|| Error::Refused("the code is wrong, check the clock of the phone".into()))?;
+        s.new_mfa = None;
+        let name = s.user.clone();
+        // Another session may have finished first.
+        let n = self.db.execute("INSERT OR IGNORE INTO mfa VALUES (?1, ?2, ?3)", params![name, secret, step])?;
+        if n == 0 { Err(Error::Refused("codes are already on".into())) } else { Ok(()) }
+    }
+
+    /// Turns the own codes off. Needs a last one.
+    pub fn stop_mfa(&mut self, name: &str, code: &str, now: u64) -> Result<()> {
+        self.check_code(name, code, now)?;
+        self.delete_mfa(name)
+    }
+
+    pub fn delete_mfa(&mut self, name: &str) -> Result<()> {
+        let n = self.db.execute("DELETE FROM mfa WHERE name = ?1", [name])?;
+        if n == 0 { Err(Error::Refused("this account has no codes".into())) } else { Ok(()) }
+    }
+
+    /// Password of the account that searches the directory. Empty if not set.
+    pub fn bind_password(&self) -> Result<String> {
+        let q = self.db.query_row("SELECT value FROM secret WHERE name = 'ldap'", [], |r| r.get(0));
+        Ok(q.optional()?.unwrap_or_default())
+    }
+
+    pub fn set_bind_password(&mut self, password: &str) -> Result<()> {
+        self.db.execute("INSERT OR REPLACE INTO secret VALUES ('ldap', ?1)", [password])?;
+        Ok(())
     }
 
     pub fn logout(&mut self, token: &str) {
@@ -270,29 +425,40 @@ mod tests {
         a
     }
 
+    /// Both halves of a local login.
+    fn login(a: &mut Accounts, name: &str, password: &str, code: Option<&str>, source: &str, now: u64) -> Result<String> {
+        a.attempt(source, now)?;
+        a.check_password(name, password)?;
+        a.finish_login(&User::Local(name.into()), code, source, now)
+    }
+
+    fn role(a: &mut Accounts, token: &str, now: u64) -> Option<String> {
+        a.session(token, now, &Config::empty("fw".parse().unwrap())).unwrap().map(|a| a.role)
+    }
+
     #[test]
     fn sessions() {
         let mut a = open();
-        let t = a.login("bob", PW, "ip", 0).unwrap();
-        assert_eq!(a.session(&t, 1000).unwrap().unwrap().role, "readonly");
+        let t = login(&mut a, "bob", PW, None, "ip", 0).unwrap();
+        assert_eq!(role(&mut a, &t, 1000).unwrap(), "readonly");
         a.set("bob", "helpdesk", None).unwrap();
-        assert_eq!(a.session(&t, 2000).unwrap().unwrap().role, "helpdesk", "a new role counts at once");
-        assert_eq!(a.session(&t, 2000 + IDLE_SECONDS).unwrap(), None, "idle");
-        let t = a.login("bob", PW, "ip", 0).unwrap();
+        assert_eq!(role(&mut a, &t, 2000).unwrap(), "helpdesk", "a new role counts at once");
+        assert_eq!(role(&mut a, &t, 2000 + IDLE_SECONDS), None, "idle");
+        let t = login(&mut a, "bob", PW, None, "ip", 0).unwrap();
         a.set("bob", "readonly", Some("another long password")).unwrap();
-        assert_eq!(a.session(&t, 1).unwrap(), None, "a new password ends sessions");
-        assert_eq!(a.login("bob", PW, "ip", 0), Err(Error::WrongLogin));
+        assert_eq!(role(&mut a, &t, 1), None, "a new password ends sessions");
+        assert_eq!(login(&mut a, "bob", PW, None, "ip", 0), Err(Error::WrongLogin));
     }
 
     #[test]
     fn guessing_is_limited_per_client() {
         let mut a = open();
         for name in ["bob", "bob", "nobody", "root", "bob"] {
-            assert_eq!(a.login(name, "wrong", "bad", 10), Err(Error::WrongLogin));
+            assert_eq!(login(&mut a, name, "wrong", None, "bad", 10), Err(Error::WrongLogin));
         }
-        assert_eq!(a.login("bob", PW, "bad", 20), Err(Error::Locked));
-        assert!(a.login("bob", PW, "good", 20).is_ok());
-        assert!(a.login("bob", PW, "bad", 10 + LOCK_SECONDS).is_ok());
+        assert_eq!(login(&mut a, "bob", PW, None, "bad", 20), Err(Error::Locked));
+        assert!(login(&mut a, "bob", PW, None, "good", 20).is_ok());
+        assert!(login(&mut a, "bob", PW, None, "bad", 10 + LOCK_SECONDS).is_ok());
     }
 
     #[test]
@@ -302,10 +468,63 @@ mod tests {
         let new = a.set_token("ci", "superuser").unwrap();
         assert_eq!(a.token(&old).unwrap(), None, "replaced");
         assert_eq!(a.token(&new).unwrap().unwrap(), Account { name: "token:ci".into(), role: "superuser".into() });
-        assert_eq!(a.session(&new, 0).unwrap(), None, "not a session");
+        assert_eq!(role(&mut a, &new, 0), None, "not a session");
         a.delete_token("ci").unwrap();
         assert_eq!(a.token(&new).unwrap(), None);
         assert!(a.delete_token("ci").is_err() && a.set_token("a:b", "readonly").is_err());
+    }
+
+    #[test]
+    fn codes() {
+        let mut a = open();
+        let t = login(&mut a, "bob", PW, None, "ip", 3000).unwrap();
+        assert!(a.confirm_mfa(&t, "123456", 3000).is_err(), "not started");
+        let secret = a.new_mfa(&t).unwrap();
+        let code = |now: u64| totp::code(&secret, now / totp::STEP_SECONDS);
+        let first = code(3000);
+        login(&mut a, "bob", PW, None, "ip", 3000).expect("counts only once confirmed");
+        assert!(a.confirm_mfa(&t, "", 3000).is_err());
+        a.confirm_mfa(&t, &first, 3000).unwrap();
+        assert!(a.new_mfa(&t).is_err(), "a stolen session cannot replace it");
+
+        for _ in 0..10 {
+            assert_eq!(login(&mut a, "bob", PW, None, "ip", 3000), Err(Error::CodeNeeded), "asking is no failure");
+        }
+        assert_eq!(login(&mut a, "bob", "wrong", None, "ip", 3000), Err(Error::WrongLogin), "says nothing about codes");
+        assert_eq!(login(&mut a, "bob", PW, Some(&first), "ip", 3000), Err(Error::WrongCode), "used before");
+        login(&mut a, "bob", PW, Some(&code(3060)), "ip", 3060).unwrap();
+
+        for n in 0..5 {
+            assert_eq!(login(&mut a, "bob", PW, Some("x"), &n.to_string(), 3120), Err(Error::WrongCode));
+        }
+        let good = code(3120);
+        assert_eq!(login(&mut a, "bob", PW, Some(&good), "new", 3120), Err(Error::Locked), "counts across addresses");
+        assert!(a.stop_mfa("bob", "x", 3300).is_err());
+        a.stop_mfa("bob", &code(3300), 3300).unwrap();
+        login(&mut a, "bob", PW, None, "ip", 3300).unwrap();
+        assert!(a.delete_mfa("bob").is_err());
+    }
+
+    #[test]
+    fn directory_sessions() {
+        let mut a = open();
+        let mut c: Config = serde_json::from_value(serde_json::json!({
+            "hostname": "fw", "ldap": {"servers": ["ipa"]}, "ldap_groups": [{"group": "cn=ops", "role": "readonly"}]
+        }))
+        .unwrap();
+        // Has the name of a local superuser, but is someone else.
+        let user = User::Directory("root".into(), vec!["cn=ops".into()]);
+        let t = a.finish_login(&user, None, "ip", 0).unwrap();
+        assert_eq!(a.session(&t, 1, &c).unwrap().unwrap(), Account { name: "ldap:root".into(), role: "readonly".into() });
+        c.ldap_groups[0].role = "superuser".parse().unwrap();
+        assert_eq!(a.session(&t, 2, &c).unwrap().unwrap().role, "superuser", "a new role counts at once");
+        for now in (0..DIRECTORY_SECONDS).step_by(1000) {
+            assert!(a.session(&t, now, &c).unwrap().is_some());
+        }
+        assert_eq!(a.session(&t, DIRECTORY_SECONDS, &c).unwrap(), None, "however busy");
+        let t = a.finish_login(&user, None, "ip", 0).unwrap();
+        c.ldap_groups.clear();
+        assert_eq!(a.session(&t, 1, &c).unwrap(), None, "no role left");
     }
 
     #[test]

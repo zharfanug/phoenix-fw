@@ -3,6 +3,8 @@
   import { otherPages, sections, tabs } from "./lib/sections";
   import { session } from "./lib/state.svelte";
   import Admins from "./pages/Admins.svelte";
+  import Codes from "./pages/Codes.svelte";
+  import Directory from "./pages/Directory.svelte";
   import Audit from "./pages/Audit.svelte";
   import Commit from "./pages/Commit.svelte";
   import Form from "./pages/Form.svelte";
@@ -18,7 +20,7 @@
   let wanted = $state(fromUrl());
   const page = $derived(otherPages[wanted]?.superuser && !session.me?.rights.superuser ? "policy" : wanted);
   let committing = $state(false);
-  let changing = $state(false);
+  let changing = $state<"password" | "codes" | null>(null);
   let error = $state("");
   let left = $state(0);
 
@@ -72,7 +74,9 @@
       {#if session.me.rights.edit.length}
         <button class="primary" disabled={session.status.undo_at !== null} onclick={() => (committing = true)}>Commit</button>
       {/if}
-      <button onclick={() => (changing = true)} title="Change password">{session.me.name}</button>
+      <span class="dim">{session.me.name}</span>
+      {#if !session.me.name.startsWith("ldap:")}<button onclick={() => (changing = "password")}>Password</button>{/if}
+      <button onclick={() => (changing = "codes")}>Login codes</button>
       <button onclick={() => attempt(() => session.logout())}>Log out</button>
     </header>
     <nav class="sub" aria-label={tab}>
@@ -87,10 +91,12 @@
         {:else if page === "admins"}<Admins />
         {:else if page === "audit"}<Audit />
         {:else if page === "dns" || page === "device"}<Form {page} />
+        {:else if page === "ldap"}<Form {page} />{#if session.me.rights.superuser}<Directory />{/if}
         {:else}<List {page} />{/if}
       {/key}
     </main>
-    {#if changing}<Password onclose={() => (changing = false)} />{/if}
+    {#if changing === "password"}<Password onclose={() => (changing = null)} />{/if}
+    {#if changing === "codes"}<Codes onclose={() => (changing = null)} />{/if}
     {#if committing}<Commit onclose={() => (committing = false)} />{/if}
   {/if}
 {/await}

@@ -11,7 +11,7 @@ interface Base {
 }
 export type Field = Base &
   (
-    | { type: "text" | "number" | "password" | "flag" | "lines" }
+    | { type: "text" | "number" | "password" | "flag" | "lines" | "block" }
     | { type: "pick"; options: () => Option[] }
     | { type: "many"; options: () => Option[]; any?: boolean }
     /** Small objects, one per line, columns separated by spaces. */
@@ -28,6 +28,8 @@ export interface Section {
   /** Items have a permanent id. */
   id?: boolean;
   ordered?: boolean;
+  /** Only superusers may edit it. */
+  superuser?: boolean;
 }
 
 const items = (key: string): Item[] => session.config[key] ?? [];
@@ -175,6 +177,32 @@ export const sections: Record<string, Section> = {
     fresh: { edit: [] },
     fields: [name, { key: "edit", label: "May edit", type: "many", options: same("policy", "nat", "objects", "network", "device"), hint: "“device” includes these roles. Everyone can read everything." }],
   },
+  ldap: {
+    tab: "Device",
+    title: "LDAP",
+    area: "device",
+    superuser: true,
+    fields: [
+      { key: "servers", label: "Servers", type: "lines", hint: "One per line, tried in order: ipa.example.com or ipa.example.com:636. Empty: only local administrators." },
+      { key: "tls", label: "Encryption", type: "pick", options: () => [["ldaps", "LDAPS"], ["starttls", "StartTLS"]] },
+      { key: "ca", label: "CA certificate", type: "block", hint: "PEM text. Empty: public certificate authorities." },
+      { key: "bind_dn", label: "Bind account", type: "text", hint: "uid=firewall,cn=sysaccounts,cn=etc,dc=example,dc=com" },
+      { key: "base_dn", label: "Search base", type: "text", hint: "cn=users,cn=accounts,dc=example,dc=com" },
+      { key: "user_attribute", label: "Login attribute", type: "text", required: true, hint: "uid, or sAMAccountName for Active Directory." },
+    ],
+  },
+  ldap_groups: {
+    tab: "Device",
+    title: "LDAP groups",
+    area: "device",
+    superuser: true,
+    ordered: true,
+    fresh: { role: "readonly" },
+    fields: [
+      { key: "group", label: "Group", type: "text", required: true, hint: "cn=admins,cn=groups,cn=accounts,dc=example,dc=com. The first line with a group of the user counts." },
+      { key: "role", label: "Role", type: "pick", options: () => [["superuser", "superuser"], ["readonly", "readonly"], ...named("roles")()] },
+    ],
+  },
 };
 
 export const tabs = ["Monitor", "Policies", "Objects", "Network", "Device"];
@@ -187,7 +215,7 @@ export const otherPages: Record<string, { tab: string; title: string; superuser?
   audit: { tab: "Device", title: "Audit log", superuser: true },
 };
 
-export const itemName = (x: Item): string => x.name ?? x.interface ?? x.destination ?? "";
+export const itemName = (x: Item): string => x.name ?? x.interface ?? x.group ?? x.destination ?? "";
 export const newId = () => "o" + Array.from(crypto.getRandomValues(new Uint8Array(6)), (b) => b.toString(16).padStart(2, "0")).join("");
 
 /** Text of one table cell. */

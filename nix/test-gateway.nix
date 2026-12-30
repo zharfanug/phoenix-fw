@@ -2,21 +2,13 @@
 # then the same after a reboot and after an undone commit.
 #
 #   client (DHCP) --- eth1 [firewall] eth2 --- 198.51.100.2 server
-{ phoenix }:
+{ common }:
 { lib, ... }:
 {
   name = "gateway";
 
   nodes = {
-    firewall = {
-      imports = [ phoenix ];
-      virtualisation.vlans = [ 1 2 ];
-      # phoenixd configures the network, not the test framework.
-      networking.interfaces = lib.mkForce { };
-      networking.primaryIPAddress = lib.mkForce "";
-      networking.primaryIPv6Address = lib.mkForce "";
-      networking.extraHosts = lib.mkForce "";
-    };
+    firewall = common.firewall [ 1 2 ];
     client = { pkgs, ... }: {
       virtualisation.vlans = [ 1 ];
       networking.useNetworkd = true;
@@ -49,29 +41,8 @@
     };
   };
 
-  testScript = ''
-    import json
-
+  testScript = common.script + ''
     ANY = ["any"]
-
-
-    def api(method, path, body=None, tag=None):
-        """Calls the API on the firewall and returns the reply and its ETag."""
-        firewall.succeed("cat > /tmp/body <<'EOF'\n" + json.dumps(body) + "\nEOF")
-        head = f"-H 'If-Match: {tag}'" if tag else ""
-        out = firewall.succeed(
-            f"curl -sSk --fail-with-body -b /tmp/jar -c /tmp/jar -D /tmp/head -X {method} {head} "
-            f"-H 'Content-Type: application/json' -d @/tmp/body https://127.0.0.1/api/v1/{path}"
-        )
-        tag = firewall.succeed("sed -n 's/^etag: //Ip' /tmp/head | tr -d '\\r'").strip()
-        return json.loads(out), tag
-
-
-    def commit(change, undo=None):
-        config, tag = api("GET", "candidate")
-        change(config)
-        api("PUT", "candidate", config, tag)
-        return api("POST", "commit", {"undo_after_seconds": undo})[0]["version"]
 
 
     def fetch(port):
@@ -82,14 +53,10 @@
     server.wait_for_unit("nginx.service")
 
     with subtest("first boot"):
-        firewall.wait_for_unit("phoenixd.service")
-        firewall.wait_for_open_port(443)
+        first_login()
         page = firewall.succeed("curl -sSkf https://127.0.0.1/")
         script = page.split('src="')[1].split('"')[0]
         firewall.succeed(f"curl -sSkf https://127.0.0.1{script} | grep -q Phoenix")
-        issue = firewall.succeed("cat /var/lib/phoenix/issue")
-        password = issue.split("First login: admin / ")[1].split()[0]
-        api("POST", "login", {"user": "admin", "password": password})
         assert api("GET", "status")[0]["running"] == 1
         assert api("GET", "candidate")[0]["interfaces"][0]["name"] == "eth0"
 

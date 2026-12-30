@@ -62,3 +62,5 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; margin: 4px 0; font-size: 
 .filters input, .filters select { color: var(--text); max-width: 190px; }
 td button.link { border: 0; padding: 0; background: none; }
 td button.link:hover { text-decoration: underline; }
+.qr { display: block; width: 220px; background: #fff; border-radius: 6px; margin: 12px 0; }
+.codes { padding-left: 18px; } .codes button { padding: 1px 7px; margin-left: 8px; }

@@ -1,5 +1,6 @@
 //! `phoenixd serve` runs the daemon. `phoenixd closed-rules` prints a ruleset
 //! that blocks everything, which the system loads before the network starts.
+//! `phoenixd reset-admin`, on the console, lets a locked out owner in again.
 
 use axum_server::tls_rustls::RustlsConfig;
 use phoenixd::{
@@ -43,8 +44,22 @@ fn main() -> Res {
             Ok(())
         }
         Some("serve") => serve(),
-        _ => Err("usage: phoenixd serve | closed-rules".into()),
+        Some("reset-admin") => reset_admin(),
+        _ => Err("usage: phoenixd serve | closed-rules | reset-admin".into()),
     }
+}
+
+/// Gives the first administrator a new password and turns the codes off.
+fn reset_admin() -> Res {
+    let mut accounts = Accounts::open(&Path::new(DATA).join("state.db"))?;
+    let password = accounts::random_text();
+    accounts.audit("console", "", "reset administrator", ADMIN)?;
+    accounts.set(ADMIN, SUPERUSER, Some(&password))?;
+    if accounts.has_mfa(ADMIN)? {
+        accounts.delete_mfa(ADMIN)?;
+    }
+    println!("{ADMIN} / {password}");
+    Ok(())
 }
 
 #[tokio::main]

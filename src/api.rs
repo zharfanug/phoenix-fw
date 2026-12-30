@@ -2,13 +2,13 @@
 
 use crate::{
     access::{self, Rights},
-    accounts::{self, Account, Accounts},
+    accounts::{self, Account, Accounts, User},
     diff::diff,
-    leases,
+    directory, leases,
     logs::{self, Filter},
     model::Config,
     store::{self, Apply, Store, now},
-    system,
+    system, totp,
 };
 use axum::{
     Json, Router,
@@ -79,9 +79,12 @@ impl From<store::Error> for ApiError {
 
 impl From<accounts::Error> for ApiError {
     fn from(e: accounts::Error) -> Self {
+        if e == accounts::Error::CodeNeeded {
+            return ApiError(StatusCode::UNAUTHORIZED, json!({"error": e.to_string(), "code_needed": true}));
+        }
         let code = match e {
             accounts::Error::Refused(_) => StatusCode::BAD_REQUEST,
-            accounts::Error::WrongLogin => StatusCode::UNAUTHORIZED,
+            accounts::Error::WrongLogin | accounts::Error::WrongCode | accounts::Error::CodeNeeded => StatusCode::UNAUTHORIZED,
             accounts::Error::Locked => StatusCode::TOO_MANY_REQUESTS,
             accounts::Error::Database(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
@@ -134,11 +137,12 @@ impl<A: Apply + Send + 'static> FromRequestParts<Arc<App<A>>> for Admin {
         let token = bearer.or_else(|| token(&p.headers)).ok_or_else(denied)?.to_string();
         let source = p.extensions.get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip().to_string()).unwrap_or_default();
         blocking(app, move |app| {
+            let config = lock(&app.store).running()?;
             let account = {
                 let mut a = lock(&app.accounts);
-                if is_api { a.token(&token)? } else { a.session(&token, now())? }.ok_or_else(denied)?
+                if is_api { a.token(&token)? } else { a.session(&token, now(), &config)? }.ok_or_else(denied)?
             };
-            let rights = access::rights(&account.role, &lock(&app.store).running()?);
+            let rights = access::rights(&account.role, &config);
             Ok(Admin { account, rights, source, token })
         })
         .await
@@ -152,6 +156,9 @@ impl Admin {
 
     /// Refuses when `a` and `b` differ in an area this role may not edit.
     fn may_change(&self, a: &Config, b: &Config) -> Result<(), ApiError> {
+        if access::superuser_only(a, b) {
+            self.superuser()?;
+        }
         let not_allowed: Vec<_> = access::changed(a, b).difference(&self.rights.edit).map(|x| format!("{x:?}").to_lowercase()).collect();
         if not_allowed.is_empty() {
             Ok(())
@@ -189,7 +196,8 @@ pub fn router<A: Apply + Send + 'static>(app: Arc<App<A>>) -> Router {
     let api = Router::new()
         .route("/login", post(login::<A>))
         .route("/logout", post(logout::<A>))
-        .route("/me", get(me))
+        .route("/me", get(me::<A>))
+        .route("/me/mfa", post(new_mfa::<A>).put(confirm_mfa::<A>).delete(stop_mfa::<A>))
         .route("/me/password", put(own_password::<A>))
         .route("/status", get(status::<A>))
         .route("/interfaces", get(interfaces::<A>))
@@ -206,6 +214,10 @@ pub fn router<A: Apply + Send + 'static>(app: Arc<App<A>>) -> Router {
         .route("/hits", get(hits::<A>))
         .route("/admins", get(admins::<A>))
         .route("/admins/{name}", delete(delete_admin::<A>).put(set_admin::<A>))
+        .route("/mfa", get(mfa_names::<A>))
+        .route("/mfa/{name}", delete(delete_mfa::<A>))
+        .route("/ldap/password", get(has_bind_password::<A>).put(set_bind_password::<A>))
+        .route("/ldap/test", post(test_ldap::<A>))
         .route("/tokens", get(tokens::<A>))
         .route("/tokens/{name}", delete(delete_token::<A>).put(set_token::<A>))
         .route("/audit", get(audit_log::<A>))
@@ -223,24 +235,71 @@ pub fn router<A: Apply + Send + 'static>(app: Arc<App<A>>) -> Router {
 struct Login {
     user: String,
     password: String,
+    code: Option<String>,
+}
+
+/// Finds out who logs in. Waiting for the directory holds no locks, so local
+/// administrators can always log in.
+async fn check_login<A: Apply + Send + 'static>(app: &Arc<App<A>>, l: &Login, source: &str) -> Result<User, LoginError> {
+    let (user, password, from) = (l.user.clone(), l.password.clone(), source.to_string());
+    let ask = blocking(app, move |app| {
+        let config = lock(&app.store).running()?;
+        let mut a = lock(&app.accounts);
+        a.attempt(&from, now())?;
+        if config.ldap.servers.is_empty() || a.is_local(&user)? {
+            a.check_password(&user, &password)?;
+            return Ok(None);
+        }
+        Ok(Some((config, a.bind_password()?)))
+    });
+    let Some((config, secret)) = ask.await? else { return Ok(User::Local(l.user.clone())) };
+    // Directories ignore case, and codes are stored by name.
+    let user = l.user.to_lowercase();
+    if accounts::check_name(&user).is_err() {
+        return Err(accounts::Error::WrongLogin.into());
+    }
+    let found = directory::find(&config.ldap, &secret, &user, Some(&l.password)).await;
+    match found {
+        Ok(f) if directory::role(&f.groups, &config.ldap_groups).is_some() => Ok(User::Directory(user, f.groups)),
+        Ok(f) => Err(LoginError(accounts::Error::WrongLogin.into(), format!("{} is in no group with a role", f.dn))),
+        Err(directory::Error::WrongLogin) => Err(accounts::Error::WrongLogin.into()),
+        Err(directory::Error::Failed(e)) => {
+            let text = "the directory did not answer, only local administrators can log in";
+            Err(LoginError(ApiError::new(StatusCode::SERVICE_UNAVAILABLE, text), e))
+        }
+    }
+}
+
+/// With a reason that only goes to the audit log.
+struct LoginError(ApiError, String);
+
+impl<E: Into<ApiError>> From<E> for LoginError {
+    fn from(e: E) -> Self {
+        LoginError(e.into(), String::new())
+    }
 }
 
 // JSON bodies need the JSON content type, which other sites cannot send here.
-async fn login<A: Send + 'static>(State(app): Ctx<A>, ConnectInfo(from): ConnectInfo<SocketAddr>, body: Body<Login>) -> Reply {
+async fn login<A: Apply + Send + 'static>(State(app): Ctx<A>, ConnectInfo(from): ConnectInfo<SocketAddr>, body: Body<Login>) -> Reply {
     let Json(l) = body?;
+    let source = from.ip().to_string();
+    let user = check_login(&app, &l, &source).await;
     blocking(&app, move |app| {
         let mut a = lock(&app.accounts);
-        let source = from.ip().to_string();
         let name: String = l.user.chars().take(64).collect();
-        match a.login(&l.user, &l.password, &source, now()) {
-            Ok(token) => {
+        let done = user.and_then(|u| Ok((u.account_name(), a.finish_login(&u, l.code.as_deref(), &source, now())?)));
+        match done {
+            Ok((name, token)) => {
                 a.audit(&name, &source, "login", "")?;
                 Ok(([(header::SET_COOKIE, format!("{COOKIE}={token}; Path=/; HttpOnly; Secure; SameSite=Strict"))], Json(json!({})))
                     .into_response())
             }
-            Err(e) => {
-                a.audit(&name, &source, "login failed", "")?;
-                Err(e.into())
+            Err(LoginError(e, reason)) => {
+                if e.1["code_needed"].is_null() {
+                    let why = if reason.is_empty() { e.1["error"].as_str().unwrap_or_default() } else { &reason };
+                    a.audit(&name, &source, "login failed", why)?;
+                }
+                Err(e)
             }
         }
     })
@@ -257,8 +316,113 @@ async fn logout<A: Apply + Send + 'static>(State(app): Ctx<A>, admin: Admin) -> 
     .await
 }
 
-async fn me(admin: Admin) -> Reply {
-    ok(json!({"name": admin.account.name, "role": admin.account.role, "rights": admin.rights}))
+async fn me<A: Apply + Send + 'static>(State(app): Ctx<A>, admin: Admin) -> Reply {
+    blocking(&app, move |app| {
+        let mfa = lock(&app.accounts).has_mfa(&admin.account.name)?;
+        ok(json!({"name": admin.account.name, "role": admin.account.role, "rights": admin.rights, "mfa": mfa}))
+    })
+    .await
+}
+
+async fn new_mfa<A: Apply + Send + 'static>(State(app): Ctx<A>, admin: Admin) -> Reply {
+    blocking(&app, move |app| {
+        let host = lock(&app.store).running()?.hostname.to_string();
+        let secret = lock(&app.accounts).new_mfa(&admin.token)?;
+        let url = totp::url(&secret, &admin.account.name, &host);
+        let (size, path) = totp::qr(&url).unwrap_or_default();
+        ok(json!({"secret": totp::base32(&secret), "url": url, "qr": {"size": size, "path": path}}))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Code {
+    code: String,
+}
+
+async fn confirm_mfa<A: Apply + Send + 'static>(State(app): Ctx<A>, admin: Admin, body: Body<Code>) -> Reply {
+    let Json(c) = body?;
+    blocking(&app, move |app| {
+        admin.audit(app, "turn on codes", "")?;
+        ok(lock(&app.accounts).confirm_mfa(&admin.token, &c.code, now())?)
+    })
+    .await
+}
+
+async fn stop_mfa<A: Apply + Send + 'static>(State(app): Ctx<A>, admin: Admin, body: Body<Code>) -> Reply {
+    let Json(c) = body?;
+    blocking(&app, move |app| {
+        admin.audit(app, "turn off codes", "")?;
+        ok(lock(&app.accounts).stop_mfa(&admin.account.name, &c.code, now()).map_err(|e| match e {
+            // The session itself is fine.
+            accounts::Error::WrongCode => ApiError::new(StatusCode::BAD_REQUEST, e),
+            e => e.into(),
+        })?)
+    })
+    .await
+}
+
+async fn mfa_names<A: Apply + Send + 'static>(State(app): Ctx<A>, admin: Admin) -> Reply {
+    admin.superuser()?;
+    blocking(&app, |app| ok(lock(&app.accounts).mfa_names()?)).await
+}
+
+/// For someone who lost the phone.
+async fn delete_mfa<A: Apply + Send + 'static>(State(app): Ctx<A>, admin: Admin, Path(name): Path<String>) -> Reply {
+    admin.superuser()?;
+    blocking(&app, move |app| {
+        admin.audit(app, "remove codes", &name)?;
+        ok(lock(&app.accounts).delete_mfa(&name)?)
+    })
+    .await
+}
+
+async fn has_bind_password<A: Apply + Send + 'static>(State(app): Ctx<A>, admin: Admin) -> Reply {
+    admin.superuser()?;
+    blocking(&app, |app| ok(json!({"set": !lock(&app.accounts).bind_password()?.is_empty()}))).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BindPassword {
+    password: String,
+}
+
+async fn set_bind_password<A: Apply + Send + 'static>(State(app): Ctx<A>, admin: Admin, body: Body<BindPassword>) -> Reply {
+    admin.superuser()?;
+    let Json(p) = body?;
+    blocking(&app, move |app| {
+        admin.audit(app, "set LDAP password", "")?;
+        ok(lock(&app.accounts).set_bind_password(&p.password)?)
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TestLdap {
+    user: String,
+}
+
+/// Looks up a user with the settings of the candidate, before they count.
+async fn test_ldap<A: Apply + Send + 'static>(State(app): Ctx<A>, admin: Admin, body: Body<TestLdap>) -> Reply {
+    admin.superuser()?;
+    let Json(t) = body?;
+    let user = t.user.clone();
+    let (config, secret) = blocking(&app, move |app| {
+        admin.audit(app, "test LDAP", &user)?;
+        Ok((lock(&app.store).candidate()?, lock(&app.accounts).bind_password()?))
+    })
+    .await?;
+    if config.ldap.servers.is_empty() {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "there are no servers"));
+    }
+    match directory::find(&config.ldap, &secret, &t.user, None).await {
+        Ok(f) => ok(json!({"dn": f.dn, "role": directory::role(&f.groups, &config.ldap_groups), "groups": f.groups})),
+        Err(directory::Error::WrongLogin) => Err(ApiError::new(StatusCode::NOT_FOUND, "the directory answers, but has no such user")),
+        Err(directory::Error::Failed(e)) => Err(ApiError::new(StatusCode::BAD_GATEWAY, e)),
+    }
 }
 
 async fn status<A: Apply + Send + 'static>(State(app): Ctx<A>, _: Admin) -> Reply {
@@ -417,7 +581,7 @@ struct SetAdmin {
 }
 
 fn known_role(role: &str, c: &Config) -> Result<(), ApiError> {
-    if [access::SUPERUSER, access::READONLY].contains(&role) || c.roles.iter().any(|r| r.id.to_string() == role) {
+    if c.has_role(role) {
         Ok(())
     } else {
         Err(ApiError::new(StatusCode::BAD_REQUEST, "there is no such role in the running configuration"))
@@ -458,13 +622,17 @@ async fn own_password<A: Apply + Send + 'static>(State(app): Ctx<A>, admin: Admi
     blocking(&app, move |app| {
         admin.audit(app, "change own password", "")?;
         let mut a = lock(&app.accounts);
-        // Wrong guesses count like failed logins. Tokens have no password.
-        if let Err(e) = a.login(&admin.account.name, &p.current, &admin.source, now()) {
-            return Err(match e {
-                accounts::Error::WrongLogin => ApiError::new(StatusCode::BAD_REQUEST, "the current password is wrong"),
-                e => e.into(),
-            });
+        let bad = |text| ApiError::new(StatusCode::BAD_REQUEST, text);
+        if !a.is_local(&admin.account.name)? {
+            return Err(bad("this account has no password here"));
         }
+        // Wrong guesses count like failed logins.
+        a.attempt(&admin.source, now())?;
+        a.check_password(&admin.account.name, &p.current).map_err(|e| match e {
+            accounts::Error::WrongLogin => bad("the current password is wrong"),
+            e => e.into(),
+        })?;
+        a.forgive(&admin.source);
         ok(a.set(&admin.account.name, &admin.account.role, Some(&p.new))?)
     })
     .await
@@ -675,7 +843,45 @@ mod tests {
         view.expect(401, "GET", "me", Value::Null).await;
         pol.expect(200, "POST", "logout", json!({})).await;
         pol.expect(401, "GET", "me", Value::Null).await;
+        // Whoever maps groups to roles could become superuser.
+        root.put(200, |c| c["roles"][0]["edit"] = json!(["device"])).await;
+        root.expect(200, "POST", "commit", json!({})).await;
+        let pol = Client::login(&app, "pol").await;
+        pol.put(200, |c| c["hostname"] = json!("fw2")).await;
+        pol.put(403, |c| c["ldap_groups"] = json!([{"group": "cn=x", "role": "superuser"}])).await;
+        root.put(200, |c| c["ldap"]["servers"] = json!(["127.0.0.1:1"])).await;
+        root.expect(422, "POST", "commit", json!({})).await;
+        root.put(200, |c| {
+            c["ldap"]["bind_dn"] = json!("cn=fw");
+            c["ldap"]["base_dn"] = json!("dc=x");
+        })
+        .await;
+        pol.expect(403, "POST", "commit", json!({})).await;
+        for (method, path, body) in [
+            ("GET", "ldap/password", Value::Null),
+            ("PUT", "ldap/password", json!({"password": "x"})),
+            ("POST", "ldap/test", json!({"user": "x"})),
+            ("GET", "mfa", Value::Null),
+            ("DELETE", "mfa/root", Value::Null),
+        ] {
+            pol.expect(403, method, path, body.clone()).await;
+            nobody.expect(401, method, path, body).await;
+        }
+        root.expect(200, "PUT", "ldap/password", json!({"password": "very secret"})).await;
+        assert_eq!(root.expect(200, "GET", "ldap/password", Value::Null).await, json!({"set": true}));
+        root.expect(200, "POST", "commit", json!({})).await;
+
+        // A dead directory stops nobody with a local account.
+        nobody.expect(503, "POST", "login", json!({"user": "someone", "password": PW})).await;
+        nobody.expect(401, "POST", "login", json!({"user": "root", "password": "wrong"})).await;
+        let root = Client::login(&app, "root").await;
+
+        let setup = root.expect(200, "POST", "me/mfa", json!({})).await;
+        assert!(setup["url"].as_str().unwrap().contains(":root?secret=") && setup["qr"]["size"].as_i64().unwrap() > 20);
+        root.expect(400, "PUT", "me/mfa", json!({"code": "nonsense"})).await;
+        assert_eq!(root.expect(200, "GET", "me", Value::Null).await["mfa"], false);
+
         let log = root.expect(200, "GET", "audit", Value::Null).await.to_string();
-        assert!(log.contains("commit failed") && !log.contains(PW));
+        assert!(log.contains("commit failed") && !log.contains(PW) && !log.contains("very secret"), "{log}");
     }
 }

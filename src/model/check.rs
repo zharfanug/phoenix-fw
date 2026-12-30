@@ -1,5 +1,5 @@
 use super::*;
-use crate::access;
+use crate::{access, directory};
 use std::collections::{HashMap, HashSet};
 
 impl Config {
@@ -25,6 +25,7 @@ impl Config {
         unique("rule", self.policy.iter().map(|r| (&r.id, &r.name)), &mut p);
         unique("NAT rule", self.nat.iter().map(|r| (&r.id, &r.name)), &mut p);
 
+        self.check_ldap(&mut p);
         self.check_interfaces(&zones, &mut p);
         self.check_routes(&mut p);
         self.check_objects(&mut p);
@@ -51,6 +52,30 @@ impl Config {
         self.check_dhcp(&mut p);
         self.check_dns(&mut p);
         p
+    }
+
+    fn check_ldap(&self, p: &mut Vec<String>) {
+        let l = &self.ldap;
+        if !l.servers.is_empty() && (l.bind_dn.is_none() || l.base_dn.is_none()) {
+            p.push("LDAP: the bind account and the search base are needed".into());
+        }
+        if !l.ca.is_empty()
+            && let Err(e) = directory::read_ca(&l.ca)
+        {
+            p.push(format!("LDAP: the CA certificate is not valid: {e}"));
+        }
+        for (n, g) in self.ldap_groups.iter().enumerate() {
+            if !self.has_role(&g.role.to_string()) {
+                p.push(format!("LDAP group {}: unknown role {}", g.group, g.role));
+            }
+            if self.ldap_groups[..n].iter().any(|o| o.group.same(&g.group)) {
+                p.push(format!("LDAP group {}: listed twice", g.group));
+            }
+        }
+    }
+
+    pub fn has_role(&self, role: &str) -> bool {
+        [access::SUPERUSER, access::READONLY].contains(&role) || self.roles.iter().any(|r| r.id.to_string() == role)
     }
 
     fn check_interfaces(&self, zones: &HashSet<&Id>, p: &mut Vec<String>) {
@@ -264,7 +289,9 @@ mod tests {
             "services": [{"id": "http", "name": "HTTP", "protocol": "tcp", "ports": "80"}],
             "policy": [{"id": "r1", "name": "Out", "from": ["lan"], "to": ["wan"], "source": ["any"], "destination": ["any"], "services": ["any"], "action": "allow"}],
             "nat": [{"id": "n1", "name": "Out", "from": ["lan"], "to": ["wan"], "source": ["any"], "destination": ["any"], "services": ["any"], "snat": "interface"}],
-            "dhcp": [{"interface": "eth1", "ranges": ["10.1.0.100-10.1.0.200"]}]
+            "dhcp": [{"interface": "eth1", "ranges": ["10.1.0.100-10.1.0.200"]}],
+            "ldap": {"servers": ["ipa.example.com", "10.1.0.5:6360"], "bind_dn": "uid=fw,dc=example,dc=com", "base_dn": "dc=example,dc=com"},
+            "ldap_groups": [{"group": "cn=admins,dc=example,dc=com", "role": "superuser"}, {"group": "cn=staff,dc=example,dc=com", "role": "readonly"}]
         })
     }
 
@@ -305,6 +332,13 @@ mod tests {
             ("/dhcp/0/ranges", json!(["10.1.0.1-10.1.0.9"]), "firewall address"),
             ("/dhcp/0/ranges", json!([]), "nothing to hand out"),
             ("/dhcp/0/interface", json!("eth9"), "fixed address"),
+            ("/ldap/servers", json!(["a:0"]), "valid port"),
+            ("/ldap/bind_dn", json!("admin"), "distinguished name"),
+            ("/ldap/base_dn", json!(null), "search base"),
+            ("/ldap", json!({"ca": "nothing"}), "no certificate"),
+            ("/ldap", json!({"user_attribute": "uid=*)("}), "attribute name"),
+            ("/ldap_groups/0/role", json!("nope"), "unknown role"),
+            ("/ldap_groups/0/group", json!("CN=staff, dc=example,dc=com"), "listed twice"),
             ("/dhcp/0", json!({"interface": "eth1", "ranges": ["10.1.0.100-10.1.0.200"], "register_names": true}), "needs a domain"),
         ];
         for (path, value, want) in cases {

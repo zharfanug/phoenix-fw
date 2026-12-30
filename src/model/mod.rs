@@ -21,6 +21,11 @@ pub struct Config {
     #[serde(default)]
     pub roles: Vec<Role>,
     #[serde(default)]
+    pub ldap: Ldap,
+    /// The first line with a group of the user decides the role.
+    #[serde(default)]
+    pub ldap_groups: Vec<LdapGroup>,
+    #[serde(default)]
     pub zones: Vec<Zone>,
     #[serde(default)]
     pub interfaces: Vec<Interface>,
@@ -50,6 +55,8 @@ impl Config {
             hostname,
             ntp: vec![],
             roles: vec![],
+            ldap: Ldap::default(),
+            ldap_groups: vec![],
             zones: vec![],
             interfaces: vec![],
             routes: vec![],
@@ -73,6 +80,46 @@ pub struct Role {
     pub id: Id,
     pub name: Name,
     pub edit: BTreeSet<Area>,
+}
+
+/// Directory for administrators. Without servers it is off. The password of
+/// the bind account is kept in the accounts database.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Ldap {
+    /// Tried in order.
+    pub servers: Vec<HostPort>,
+    pub tls: LdapTls,
+    /// Certificates in PEM form that sign the servers. Empty: public ones.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub ca: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bind_dn: Option<Dn>,
+    /// Where users are searched.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_dn: Option<Dn>,
+    /// The attribute with the login name.
+    pub user_attribute: Attribute,
+}
+
+impl Default for Ldap {
+    fn default() -> Self {
+        Ldap { servers: vec![], tls: LdapTls::Ldaps, ca: String::new(), bind_dn: None, base_dn: None, user_attribute: Attribute::uid() }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LdapTls {
+    Ldaps,
+    Starttls,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LdapGroup {
+    pub group: Dn,
+    pub role: Id,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

@@ -40,6 +40,12 @@ pub fn rights(role: &str, c: &Config) -> Rights {
     Rights { superuser: false, edit }
 }
 
+/// Whether only a superuser may turn `a` into `b`. Who decides which directory
+/// groups have which role could otherwise become one.
+pub fn superuser_only(a: &Config, b: &Config) -> bool {
+    (&a.ldap, &a.ldap_groups) != (&b.ldap, &b.ldap_groups)
+}
+
 /// The areas in which two configurations differ.
 pub fn changed(a: &Config, b: &Config) -> BTreeSet<Area> {
     // Listing every field makes the compiler ask for an area when one is added.
@@ -47,6 +53,8 @@ pub fn changed(a: &Config, b: &Config) -> BTreeSet<Area> {
         hostname,
         ntp,
         roles,
+        ldap,
+        ldap_groups,
         zones,
         interfaces,
         routes,
@@ -62,7 +70,7 @@ pub fn changed(a: &Config, b: &Config) -> BTreeSet<Area> {
     let objects =
         (addresses, address_groups, services, service_groups) == (&b.addresses, &b.address_groups, &b.services, &b.service_groups);
     let network = (zones, interfaces, routes, dhcp, dns) == (&b.zones, &b.interfaces, &b.routes, &b.dhcp, &b.dns);
-    let device = (hostname, ntp, roles) == (&b.hostname, &b.ntp, &b.roles);
+    let device = (hostname, ntp, roles, ldap, ldap_groups) == (&b.hostname, &b.ntp, &b.roles, &b.ldap, &b.ldap_groups);
     [
         (Area::Policy, *policy == b.policy),
         (Area::Nat, *nat == b.nat),

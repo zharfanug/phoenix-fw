@@ -9,7 +9,7 @@
   const section = $derived(sections[page]!);
   const items: Item[] = $derived(session.config[page] ?? []);
   const columns = $derived(section.fields.filter((f) => !f.detail));
-  const editable = $derived(session.canEdit(section.area));
+  const editable = $derived(session.canEdit(section));
 
   let form = $state<Item>({});
   /** Position being edited, or -1 for a new item. */

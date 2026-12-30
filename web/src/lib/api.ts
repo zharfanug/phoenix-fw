@@ -1,9 +1,11 @@
 export class ApiError extends Error {
+  readonly codeNeeded: boolean;
   constructor(
     readonly status: number,
-    body: { error?: string; details?: string[] },
+    body: { error?: string; details?: string[]; code_needed?: boolean },
   ) {
     super([body.error ?? `Request failed (${status})`, ...(body.details ?? [])].join("\n"));
+    this.codeNeeded = body.code_needed ?? false;
   }
 }
 

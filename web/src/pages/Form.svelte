@@ -5,7 +5,7 @@
   import { fromForm, sections, toForm } from "../lib/sections";
   import { session, type Item } from "../lib/state.svelte";
 
-  let { page }: { page: "dns" | "device" } = $props();
+  let { page }: { page: "dns" | "device" | "ldap" } = $props();
   const section = untrack(() => sections[page]!);
   // The device page edits top-level values, the others their own section.
   const top = untrack(() => page === "device");
@@ -27,7 +27,7 @@
 
 <h1>{section.title}</h1>
 <form class="page" onsubmit={submit}>
-  <fieldset disabled={!session.canEdit(section.area)}>
+  <fieldset disabled={!session.canEdit(section)}>
     <Fields fields={section.fields} bind:form />
     <p class={failed ? "error" : "dim"} role="status">{message}</p>
     <button class="primary">Save</button>

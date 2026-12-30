@@ -11,6 +11,7 @@ Status: early development, not ready for production.
 - Edit a candidate, compare, commit. A commit can undo itself unless confirmed
 - Every version is kept and can be loaded, downloaded and restored
 - Traffic log with search, session count per rule
+- Administrators from LDAP (FreeIPA, Active Directory) by group, login codes (TOTP)
 - Web interface and REST API, administrators with roles, API tokens, audit log
 
 ## Build
@@ -34,9 +35,13 @@ during deployment.
 The first adapter is for management and uses DHCP. The console shows the address
 and the first password.
 
+## Locked out?
+Log in on the console as `admin` and run `sudo phoenixd reset-admin`. It prints a
+new password for the web interface and turns the login codes of `admin` off.
+
 ## Test
-    tests/run.sh        # unit tests, and packets through real rules
-    nix/run.sh check    # virtual network with a client and a server
+    tests/run.sh        # unit tests, packets through real rules, a real LDAP server
+    nix/run.sh check    # virtual networks: a gateway, and directory logins
     nix/run.sh boot     # the disk image: boot, login, resize
 
 ## License

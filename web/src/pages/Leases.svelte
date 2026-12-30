@@ -39,7 +39,7 @@
               <td>{l.hostname}</td>
               <td>{when(l.expires)}</td>
               <td>{objects(l)}</td>
-              <td class="actions">{#if session.canEdit("objects") && !objects(l)}<button aria-label="Create object for {l.ip}" onclick={() => add(l)}>Create object</button>{/if}</td>
+              <td class="actions">{#if session.canEdit({ area: "objects" }) && !objects(l)}<button aria-label="Create object for {l.ip}" onclick={() => add(l)}>Create object</button>{/if}</td>
             </tr>
           {/each}
         </tbody>

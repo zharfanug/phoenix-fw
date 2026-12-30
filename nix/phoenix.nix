@@ -188,7 +188,7 @@ in
       };
     };
 
-    environment.systemPackages = with pkgs; [ conntrack-tools dnsutils nftables tcpdump ];
+    environment.systemPackages = [ cfg.package ] ++ (with pkgs; [ conntrack-tools dnsutils nftables tcpdump ]);
     documentation.enable = false;
     system.stateVersion = "26.11";
   };

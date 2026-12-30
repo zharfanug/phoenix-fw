@@ -73,6 +73,68 @@ checked_text!(
 checked_text!(HostName, "host name", label);
 checked_text!(Domain, "domain name", |s| s.len() <= 253 && s.split('.').all(label));
 
+checked_text!(
+    /// Name of an entry in a directory, such as `cn=admins,dc=example,dc=com`.
+    Dn,
+    "distinguished name",
+    |s| s.len() <= 1024 && !s.contains(char::is_control) && s.split(',').next().is_some_and(|p| p.find('=').is_some_and(|i| i > 0))
+);
+checked_text!(Attribute, "attribute name", |s| chars(s, 64, "-") && s.starts_with(|c: char| c.is_ascii_alphabetic()));
+
+impl Dn {
+    /// Directories ignore case, and spaces next to separators.
+    pub fn same(&self, other: &Dn) -> bool {
+        let plain = |d: &Dn| {
+            let mut out = String::new();
+            let mut after_comma = false;
+            for c in d.0.to_lowercase().chars() {
+                if c == ' ' && after_comma {
+                    continue;
+                }
+                after_comma = c == ',' && !out.ends_with('\\');
+                out.push(c);
+            }
+            out
+        };
+        plain(self) == plain(other)
+    }
+}
+
+impl Attribute {
+    pub fn uid() -> Self {
+        Attribute("uid".into())
+    }
+}
+
+/// A server, `host` or `host:port`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct HostPort {
+    pub host: Domain,
+    pub port: Option<u16>,
+}
+
+impl FromStr for HostPort {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        let Some((host, port)) = s.split_once(':') else { return Ok(HostPort { host: s.parse()?, port: None }) };
+        match port.parse() {
+            Ok(p) if p > 0 => Ok(HostPort { host: host.parse()?, port: Some(p) }),
+            _ => Err(format!("{s:?} has no valid port")),
+        }
+    }
+}
+
+impl fmt::Display for HostPort {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self.port {
+            Some(p) => write!(f, "{}:{p}", self.host),
+            None => self.host.fmt(f),
+        }
+    }
+}
+string_type!(HostPort);
+
 /// An IPv4 address with a prefix length, such as `10.0.0.1/24`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]

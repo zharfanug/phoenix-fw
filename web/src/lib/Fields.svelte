@@ -32,7 +32,7 @@
         <select {id} bind:value={form[f.key]}>
           {#each f.options() as [value, label] (value)}<option {value}>{label}</option>{/each}
         </select>
-      {:else if f.type === "lines" || f.type === "rows"}
+      {:else if f.type === "lines" || f.type === "rows" || f.type === "block"}
         <textarea {id} rows="4" spellcheck="false" bind:value={form[f.key]}></textarea>
       {:else if f.type === "number"}
         <input {id} type="number" min="0" bind:value={form[f.key]} />

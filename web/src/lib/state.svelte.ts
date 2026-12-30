@@ -6,6 +6,8 @@ export type Area = "policy" | "nat" | "objects" | "network" | "device";
 export interface Me {
   name: string;
   role: string;
+  /** Logs in with a code of an authenticator app. */
+  mfa: boolean;
   rights: { superuser: boolean; edit: Area[] };
 }
 export interface Status {
@@ -66,8 +68,8 @@ class Session {
     this.me = null;
   }
 
-  canEdit(area: Area) {
-    return this.me?.rights.edit.includes(area) ?? false;
+  canEdit(s: { area: Area; superuser?: boolean }) {
+    return !!this.me && (s.superuser ? this.me.rights.superuser : this.me.rights.edit.includes(s.area));
   }
 }
 

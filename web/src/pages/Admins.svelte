@@ -10,6 +10,9 @@
   type Admin = { name: string; role: string };
   const get = () => call<Admin[]>("GET", "admins");
   let list = $state.raw(get());
+  const getCodes = () => call<string[]>("GET", "mfa").then((r) => r.data);
+  let codes = $state.raw(getCodes());
+  let removing = $state<string | null>(null);
   let form = $state<Item>({});
   let editing = $state<"new" | Admin | null>(null);
   let deleting = $state<Admin | null>(null);
@@ -32,7 +35,11 @@
   }
   async function remove(a: Admin) {
     await call("DELETE", `admins/${encodeURIComponent(a.name)}`);
-    list = get();
+    [list, codes] = [get(), getCodes()];
+  }
+  async function removeCodes(name: string) {
+    await call("DELETE", `mfa/${encodeURIComponent(name)}`);
+    codes = getCodes();
   }
 </script>
 
@@ -64,6 +71,20 @@
   <p class="error" role="alert">{errorText(e)}</p>
 {/await}
 
+<h2 class="top">Login codes</h2>
+{#await codes then names}
+  {#if names.length}
+    <p class="dim">These accounts also need a code of an authenticator app. Remove it when someone has lost the phone.</p>
+    <ul class="codes">
+      {#each names as n (n)}<li>{n} <button aria-label="Remove codes of {n}" onclick={() => (removing = n)}>Remove</button></li>{/each}
+    </ul>
+  {:else}
+    <p class="dim">Nobody uses codes yet. Everyone can turn them on with “Login codes” at the top.</p>
+  {/if}
+{:catch e}
+  <p class="error" role="alert">{errorText(e)}</p>
+{/await}
+
 <Tokens {roles} />
 
 {#if editing}
@@ -75,5 +96,11 @@
   {const a = $derived(deleting)}
   <Dialog title="Delete" action="Delete" onsubmit={() => remove(a)} onclose={() => (deleting = null)}>
     <p>Delete administrator “{a.name}”? This ends their sessions.</p>
+  </Dialog>
+{/if}
+{#if removing}
+  {const name = $derived(removing)}
+  <Dialog title="Remove codes" action="Remove" onsubmit={() => removeCodes(name)} onclose={() => (removing = null)}>
+    <p>“{name}” can then log in with only the password.</p>
   </Dialog>
 {/if}

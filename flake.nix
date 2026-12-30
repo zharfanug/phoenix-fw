@@ -10,6 +10,8 @@
       appliance = nixpkgs.lib.nixosSystem {
         modules = [ self.nixosModules.phoenix ./nix/appliance.nix { nixpkgs.hostPlatform = system; } ];
       };
+      common = import ./nix/test-common.nix { phoenix = self.nixosModules.phoenix; };
+      test = file: pkgs.testers.runNixOSTest (import file { inherit common; });
     in
     {
       nixosModules.phoenix = { ... }: {
@@ -26,6 +28,9 @@
         ova = pkgs.callPackage ./nix/ova.nix { image = self.packages.${system}.image; };
       };
 
-      checks.${system}.gateway = pkgs.testers.runNixOSTest (import ./nix/test-gateway.nix { phoenix = self.nixosModules.phoenix; });
+      checks.${system} = {
+        gateway = test ./nix/test-gateway.nix;
+        admins = test ./nix/test-admins.nix;
+      };
     };
 }
