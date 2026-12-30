@@ -94,6 +94,13 @@ fn token_key(token: &str) -> [u8; 32] {
     Sha256::digest(token.as_bytes()).into()
 }
 
+fn check_name(name: &str) -> Result<()> {
+    let good = (1..=32).contains(&name.len())
+        && name.starts_with(|c: char| c.is_ascii_lowercase())
+        && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "._-".contains(c));
+    if good { Ok(()) } else { Err(Error::Refused("a name has 1 to 32 lower case letters, digits, dots or dashes".into())) }
+}
+
 impl Accounts {
     pub fn open(path: &Path) -> Result<Self> {
         let db = Connection::open(path)?;
@@ -101,6 +108,7 @@ impl Accounts {
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = FULL;
              CREATE TABLE IF NOT EXISTS admin (name TEXT PRIMARY KEY, role TEXT NOT NULL, hash TEXT NOT NULL) STRICT;
+             CREATE TABLE IF NOT EXISTS token (name TEXT PRIMARY KEY, role TEXT NOT NULL, hash BLOB NOT NULL UNIQUE) STRICT;
              CREATE TABLE IF NOT EXISTS audit (
                  id INTEGER PRIMARY KEY, time INTEGER NOT NULL, user TEXT NOT NULL,
                  source TEXT NOT NULL, action TEXT NOT NULL, detail TEXT NOT NULL) STRICT;",
@@ -112,6 +120,36 @@ impl Accounts {
         let mut q = self.db.prepare("SELECT name, role FROM admin ORDER BY name")?;
         let rows = q.query_map([], |r| Ok(Account { name: r.get(0)?, role: r.get(1)? }))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn tokens(&self) -> Result<Vec<Account>> {
+        let mut q = self.db.prepare("SELECT name, role FROM token ORDER BY name")?;
+        let rows = q.query_map([], |r| Ok(Account { name: r.get(0)?, role: r.get(1)? }))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Creates an API token, or replaces the one with this name. The token is
+    /// returned once and only its hash is kept.
+    pub fn set_token(&mut self, name: &str, role: &str) -> Result<String> {
+        check_name(name)?;
+        let token = random_text();
+        let sql = "INSERT INTO token VALUES (?1, ?2, ?3) ON CONFLICT (name) DO UPDATE SET role = ?2, hash = ?3";
+        self.db.execute(sql, params![name, role, token_key(&token)])?;
+        Ok(token)
+    }
+
+    pub fn delete_token(&mut self, name: &str) -> Result<()> {
+        let n = self.db.execute("DELETE FROM token WHERE name = ?1", [name])?;
+        if n == 0 { Err(Error::Refused("there is no such token".into())) } else { Ok(()) }
+    }
+
+    /// The account an API token stands for. The colon keeps its name apart from
+    /// those of people.
+    pub fn token(&self, token: &str) -> Result<Option<Account>> {
+        let q = self.db.query_row("SELECT name, role FROM token WHERE hash = ?1", [token_key(token)], |r| {
+            Ok(Account { name: format!("token:{}", r.get::<_, String>(0)?), role: r.get(1)? })
+        });
+        Ok(q.optional()?)
     }
 
     fn get(&self, name: &str) -> Result<Option<(String, String)>> {
@@ -129,12 +167,7 @@ impl Accounts {
 
     /// Creates an administrator, or changes the role and optionally the password.
     pub fn set(&mut self, name: &str, role: &str, password: Option<&str>) -> Result<()> {
-        let good = (1..=32).contains(&name.len())
-            && name.starts_with(|c: char| c.is_ascii_lowercase())
-            && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "._-".contains(c));
-        if !good {
-            return Err(Error::Refused("a user name has 1 to 32 lower case letters, digits, dots or dashes".into()));
-        }
+        check_name(name)?;
         if password.is_some_and(|p| p.chars().count() < MIN_PASSWORD || p.len() > 1024) {
             return Err(Error::Refused(format!("a password needs at least {MIN_PASSWORD} characters")));
         }
@@ -260,6 +293,19 @@ mod tests {
         assert_eq!(a.login("bob", PW, "bad", 20), Err(Error::Locked));
         assert!(a.login("bob", PW, "good", 20).is_ok());
         assert!(a.login("bob", PW, "bad", 10 + LOCK_SECONDS).is_ok());
+    }
+
+    #[test]
+    fn tokens() {
+        let mut a = open();
+        let old = a.set_token("ci", "readonly").unwrap();
+        let new = a.set_token("ci", "superuser").unwrap();
+        assert_eq!(a.token(&old).unwrap(), None, "replaced");
+        assert_eq!(a.token(&new).unwrap().unwrap(), Account { name: "token:ci".into(), role: "superuser".into() });
+        assert_eq!(a.session(&new, 0).unwrap(), None, "not a session");
+        a.delete_token("ci").unwrap();
+        assert_eq!(a.token(&new).unwrap(), None);
+        assert!(a.delete_token("ci").is_err() && a.set_token("a:b", "readonly").is_err());
     }
 
     #[test]

@@ -13,7 +13,7 @@ use axum::{
     extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, Path, State, rejection::JsonRejection},
     http::{HeaderMap, HeaderValue, StatusCode, header, request::Parts},
     response::{IntoResponse, Response},
-    routing::{delete, get, post},
+    routing::{delete, get, post, put},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -82,7 +82,10 @@ impl From<accounts::Error> for ApiError {
 
 impl From<JsonRejection> for ApiError {
     fn from(e: JsonRejection) -> Self {
-        Self::new(e.status(), e.body_text())
+        // Without the parser's introduction and position.
+        let text = e.body_text();
+        let text = text.strip_prefix("Failed to deserialize the JSON body into the target type: ").unwrap_or(&text);
+        Self::new(e.status(), text.rsplit_once(" at line ").map_or(text, |(t, _)| t))
     }
 }
 
@@ -99,7 +102,7 @@ fn ok(v: impl serde::Serialize) -> Reply {
     Ok(Json(v).into_response())
 }
 
-/// A logged-in administrator. A handler that takes one cannot be reached
+/// A logged-in administrator or an API token. A handler that takes one cannot be reached
 /// without a session.
 pub struct Admin {
     account: Account,
@@ -117,10 +120,15 @@ impl<A: Apply + Send + 'static> FromRequestParts<Arc<App<A>>> for Admin {
     type Rejection = ApiError;
     async fn from_request_parts(p: &mut Parts, app: &Arc<App<A>>) -> Result<Self, ApiError> {
         let denied = || ApiError::new(StatusCode::UNAUTHORIZED, "not logged in");
-        let token = token(&p.headers).ok_or_else(denied)?.to_string();
+        let bearer = p.headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()?.strip_prefix("Bearer "));
+        let is_api = bearer.is_some();
+        let token = bearer.or_else(|| token(&p.headers)).ok_or_else(denied)?.to_string();
         let source = p.extensions.get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip().to_string()).unwrap_or_default();
         blocking(app, move |app| {
-            let account = lock(&app.accounts).session(&token, now())?.ok_or_else(denied)?;
+            let account = {
+                let mut a = lock(&app.accounts);
+                if is_api { a.token(&token)? } else { a.session(&token, now())? }.ok_or_else(denied)?
+            };
             let rights = access::rights(&account.role, &lock(&app.store).running()?);
             Ok(Admin { account, rights, source, token })
         })
@@ -173,6 +181,7 @@ pub fn router<A: Apply + Send + 'static>(app: Arc<App<A>>) -> Router {
         .route("/login", post(login::<A>))
         .route("/logout", post(logout::<A>))
         .route("/me", get(me))
+        .route("/me/password", put(own_password::<A>))
         .route("/status", get(status::<A>))
         .route("/interfaces", get(interfaces::<A>))
         .route("/candidate", get(candidate::<A>).put(edit::<A>).delete(discard::<A>))
@@ -185,6 +194,8 @@ pub fn router<A: Apply + Send + 'static>(app: Arc<App<A>>) -> Router {
         .route("/versions/{n}/load", post(load::<A>))
         .route("/admins", get(admins::<A>))
         .route("/admins/{name}", delete(delete_admin::<A>).put(set_admin::<A>))
+        .route("/tokens", get(tokens::<A>))
+        .route("/tokens/{name}", delete(delete_token::<A>).put(set_token::<A>))
         .route("/audit", get(audit_log::<A>))
         .fallback(|| async { ApiError::new(StatusCode::NOT_FOUND, "no such API call") })
         .layer(DefaultBodyLimit::max(16 << 20))
@@ -374,16 +385,20 @@ struct SetAdmin {
     password: Option<String>,
 }
 
+fn known_role(role: &str, c: &Config) -> Result<(), ApiError> {
+    if [access::SUPERUSER, access::READONLY].contains(&role) || c.roles.iter().any(|r| r.id.to_string() == role) {
+        Ok(())
+    } else {
+        Err(ApiError::new(StatusCode::BAD_REQUEST, "there is no such role in the running configuration"))
+    }
+}
+
 async fn set_admin<A: Apply + Send + 'static>(State(app): Ctx<A>, admin: Admin, Path(name): Path<String>, body: Body<SetAdmin>) -> Reply {
     admin.superuser()?;
     let Json(s) = body?;
     blocking(&app, move |app| {
         let running = lock(&app.store).running()?;
-        let known =
-            [access::SUPERUSER, access::READONLY].contains(&s.role.as_str()) || running.roles.iter().any(|r| r.id.to_string() == s.role);
-        if !known {
-            return Err(ApiError::new(StatusCode::BAD_REQUEST, "there is no such role in the running configuration"));
-        }
+        known_role(&s.role, &running)?;
         admin.audit(app, "set administrator", &format!("{name} {}", s.role))?;
         ok(lock(&app.accounts).set(&name, &s.role, s.password.as_deref())?)
     })
@@ -395,6 +410,63 @@ async fn delete_admin<A: Apply + Send + 'static>(State(app): Ctx<A>, admin: Admi
     blocking(&app, move |app| {
         admin.audit(app, "delete administrator", &name)?;
         ok(lock(&app.accounts).delete(&name)?)
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OwnPassword {
+    current: String,
+    new: String,
+}
+
+/// Ends all sessions of this administrator, including the current one.
+async fn own_password<A: Apply + Send + 'static>(State(app): Ctx<A>, admin: Admin, body: Body<OwnPassword>) -> Reply {
+    let Json(p) = body?;
+    blocking(&app, move |app| {
+        admin.audit(app, "change own password", "")?;
+        let mut a = lock(&app.accounts);
+        // Wrong guesses count like failed logins. Tokens have no password.
+        if let Err(e) = a.login(&admin.account.name, &p.current, &admin.source, now()) {
+            return Err(match e {
+                accounts::Error::WrongLogin => ApiError::new(StatusCode::BAD_REQUEST, "the current password is wrong"),
+                e => e.into(),
+            });
+        }
+        ok(a.set(&admin.account.name, &admin.account.role, Some(&p.new))?)
+    })
+    .await
+}
+
+async fn tokens<A: Apply + Send + 'static>(State(app): Ctx<A>, admin: Admin) -> Reply {
+    admin.superuser()?;
+    blocking(&app, |app| ok(lock(&app.accounts).tokens()?)).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SetToken {
+    role: String,
+}
+
+async fn set_token<A: Apply + Send + 'static>(State(app): Ctx<A>, admin: Admin, Path(name): Path<String>, body: Body<SetToken>) -> Reply {
+    admin.superuser()?;
+    let Json(s) = body?;
+    blocking(&app, move |app| {
+        let running = lock(&app.store).running()?;
+        known_role(&s.role, &running)?;
+        admin.audit(app, "set token", &format!("{name} {}", s.role))?;
+        ok(json!({"token": lock(&app.accounts).set_token(&name, &s.role)?}))
+    })
+    .await
+}
+
+async fn delete_token<A: Apply + Send + 'static>(State(app): Ctx<A>, admin: Admin, Path(name): Path<String>) -> Reply {
+    admin.superuser()?;
+    blocking(&app, move |app| {
+        admin.audit(app, "delete token", &name)?;
+        ok(lock(&app.accounts).delete_token(&name)?)
     })
     .await
 }
@@ -437,7 +509,7 @@ mod tests {
                 .method(method)
                 .uri(format!("/api/v1/{path}"))
                 .header("content-type", "application/json")
-                .header("cookie", &self.cookie)
+                .header(if self.cookie.starts_with("Bearer") { "authorization" } else { "cookie" }, &self.cookie)
                 .header("if-match", tag)
                 .extension(ConnectInfo(from))
                 .body(HttpBody::from(body.to_string()))
@@ -518,7 +590,8 @@ mod tests {
 
         // A stale or missing tag, broken values and broken references.
         root.expect(412, "PUT", "candidate", json!({"hostname": "x"})).await;
-        root.expect(422, "PUT", "candidate", json!({"hostname": "a b"})).await;
+        let text = root.expect(422, "PUT", "candidate", json!({"hostname": "a b"})).await["error"].to_string();
+        assert!(!text.contains("deserialize") && !text.contains("line"), "{text}");
         root.put(200, |c| c["policy"] = json!([])).await;
         root.put(200, |c| c["routes"] = json!([{"destination": "0.0.0.0/0", "gateway": "192.0.2.1"}])).await;
         assert_eq!(root.expect(422, "POST", "commit", json!({})).await["details"].as_array().unwrap().len(), 1);
@@ -534,6 +607,24 @@ mod tests {
         pol.expect(403, "POST", "versions/1/load", json!({})).await;
         root.expect(200, "POST", "versions/1/load", json!({})).await;
         root.expect(404, "GET", "versions/9", Value::Null).await;
+
+        // Tokens have the rights of their role and no password.
+        view.expect(403, "PUT", "tokens/ci", json!({"role": "readonly"})).await;
+        root.expect(400, "PUT", "tokens/ci", json!({"role": "nothing"})).await;
+        let token = root.expect(200, "PUT", "tokens/ci", json!({"role": "readonly"})).await["token"].as_str().unwrap().to_string();
+        let ci = Client { app: app.clone(), cookie: format!("Bearer {token}") };
+        assert_eq!(ci.expect(200, "GET", "me", Value::Null).await["name"], "token:ci");
+        ci.expect(403, "POST", "commit", json!({})).await;
+        ci.expect(400, "PUT", "me/password", json!({"current": PW, "new": "a new long password"})).await;
+        root.expect(200, "DELETE", "tokens/ci", Value::Null).await;
+        ci.expect(401, "GET", "me", Value::Null).await;
+
+        // Everyone may change their own password, knowing the old one.
+        pol.expect(400, "PUT", "me/password", json!({"current": "wrong", "new": "a new long password"})).await;
+        pol.expect(200, "PUT", "me/password", json!({"current": PW, "new": "a new long password"})).await;
+        pol.expect(401, "GET", "me", Value::Null).await;
+        root.expect(200, "PUT", "admins/pol", json!({"role": "rules", "password": PW})).await;
+        let pol = Client::login(&app, "pol").await;
 
         root.expect(400, "DELETE", "admins/root", Value::Null).await;
         root.expect(200, "DELETE", "admins/view", Value::Null).await;

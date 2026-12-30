@@ -8,12 +8,15 @@
   import Form from "./pages/Form.svelte";
   import List from "./pages/List.svelte";
   import Login from "./pages/Login.svelte";
+  import Password from "./pages/Password.svelte";
   import Versions from "./pages/Versions.svelte";
 
   const all = { ...sections, ...otherPages };
   const fromUrl = () => (location.hash.slice(1) in all ? location.hash.slice(1) : "policy");
-  let page = $state(fromUrl());
+  let wanted = $state(fromUrl());
+  const page = $derived(otherPages[wanted]?.superuser && !session.me?.rights.superuser ? "policy" : wanted);
   let committing = $state(false);
+  let changing = $state(false);
   let error = $state("");
   let left = $state(0);
 
@@ -45,7 +48,7 @@
   const keep = () => attempt(() => call("POST", "commit/confirm", {}).then(() => session.reload()));
 </script>
 
-<svelte:window onhashchange={() => (page = fromUrl())} />
+<svelte:window onhashchange={() => (wanted = fromUrl())} />
 
 {#await ready then}
   {#if !session.me}
@@ -67,7 +70,7 @@
       {#if session.me.rights.edit.length}
         <button class="primary" disabled={session.status.undo_at !== null} onclick={() => (committing = true)}>Commit</button>
       {/if}
-      <span class="dim">{session.me.name}</span>
+      <button onclick={() => (changing = true)} title="Change password">{session.me.name}</button>
       <button onclick={() => attempt(() => session.logout())}>Log out</button>
     </header>
     <nav class="sub" aria-label={tab}>
@@ -83,6 +86,7 @@
         {:else}<List {page} />{/if}
       {/key}
     </main>
+    {#if changing}<Password onclose={() => (changing = false)} />{/if}
     {#if committing}<Commit onclose={() => (committing = false)} />{/if}
   {/if}
 {/await}

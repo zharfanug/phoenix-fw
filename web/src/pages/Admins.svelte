@@ -5,6 +5,8 @@
   import type { Field, Option } from "../lib/sections";
   import { session, type Item } from "../lib/state.svelte";
 
+  import Tokens from "./Tokens.svelte";
+
   type Admin = { name: string; role: string };
   const get = () => call<Admin[]>("GET", "admins");
   let list = $state.raw(get());
@@ -61,6 +63,8 @@
 {:catch e}
   <p class="error" role="alert">{errorText(e)}</p>
 {/await}
+
+<Tokens {roles} />
 
 {#if editing}
   <Dialog title={editing === "new" ? "Add administrator" : `Edit ${editing.name}`} action="Save" onsubmit={save} onclose={() => (editing = null)}>
