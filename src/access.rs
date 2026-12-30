@@ -29,6 +29,9 @@ pub struct Rights {
 
 pub const SUPERUSER: &str = "superuser";
 pub const READONLY: &str = "readonly";
+/// May use the VPN portal, and nothing else.
+pub const VPN: &str = "vpn";
+pub const BUILT_IN: [&str; 3] = [SUPERUSER, READONLY, VPN];
 
 /// Looks up a role in the running configuration. An unknown role can only read.
 pub fn rights(role: &str, c: &Config) -> Rights {
@@ -67,6 +70,7 @@ pub fn changed(a: &Config, b: &Config) -> BTreeSet<Area> {
         routes,
         ospf,
         ospf_interfaces,
+        portal,
         addresses,
         address_groups,
         services,
@@ -78,8 +82,8 @@ pub fn changed(a: &Config, b: &Config) -> BTreeSet<Area> {
     } = a;
     let objects =
         (addresses, address_groups, services, service_groups) == (&b.addresses, &b.address_groups, &b.services, &b.service_groups);
-    let network = (zones, interfaces, tunnels, peers, routes, ospf, ospf_interfaces, dhcp, dns)
-        == (&b.zones, &b.interfaces, &b.tunnels, &b.peers, &b.routes, &b.ospf, &b.ospf_interfaces, &b.dhcp, &b.dns);
+    let network = (zones, interfaces, tunnels, peers, routes, ospf, ospf_interfaces, portal, dhcp, dns)
+        == (&b.zones, &b.interfaces, &b.tunnels, &b.peers, &b.routes, &b.ospf, &b.ospf_interfaces, &b.portal, &b.dhcp, &b.dns);
     let device = (hostname, ntp, roles, require_codes, ldap, ldap_groups, syslog, ha)
         == (&b.hostname, &b.ntp, &b.roles, &b.require_codes, &b.ldap, &b.ldap_groups, &b.syslog, &b.ha);
     [

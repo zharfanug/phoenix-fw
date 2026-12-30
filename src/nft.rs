@@ -13,6 +13,9 @@ use std::{
 /// NFLOG group that receives logged sessions.
 pub const LOG_GROUP: u16 = 1;
 
+/// Connections to the VPN portal.
+const PORTAL: &str = "tcp dport 4443";
+
 /// Port for the session table of the other firewall.
 pub const SESSION_PORT: u16 = 3780;
 
@@ -106,13 +109,14 @@ impl Renderer<'_> {
             rule(o, &format!("iifname \"{}\" ip protocol 89 accept", i.interface));
         }
         for i in self.c.ports() {
-            for s in i.allow {
+            for s in i.allow.iter().filter(|s| **s != LocalService::Portal || self.c.portal.tunnel.is_some()) {
                 let m = match s {
                     LocalService::Ping => "icmp type echo-request",
                     LocalService::Https => "tcp dport 443",
                     LocalService::Ssh => "tcp dport 22",
                     LocalService::Dns => "meta l4proto { tcp, udp } th dport 53",
                     LocalService::Dhcp => "udp dport 67",
+                    LocalService::Portal => PORTAL,
                 };
                 rule(o, &format!("iifname \"{}\" {m} accept", i.name));
             }

@@ -4,7 +4,7 @@
 //! by [`Store::tick`] and [`Store::boot`] from what is on disk, so it also
 //! works when the commit itself crashed the machine.
 
-use crate::model::Config;
+use crate::{devices::Device, model::Config};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     fmt, fs,
@@ -14,13 +14,14 @@ use std::{
 };
 
 /// Puts a configuration into effect.
-/// What services need and nobody may read in the configuration.
+/// What services need and is not configuration.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Secrets {
     /// The private key of all WireGuard tunnels.
     pub vpn_key: String,
     /// Empty if not set.
     pub ospf_password: String,
+    pub devices: Vec<Device>,
 }
 
 pub trait Apply {

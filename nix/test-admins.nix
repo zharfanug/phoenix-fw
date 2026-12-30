@@ -110,7 +110,26 @@ in
         api("DELETE", "mfa/ldap:bob")
         api("POST", "login", bob)
 
-        # Without the directory, local administrators and the console remain.
+    with subtest("devices of someone who left"):
+        def portal(c):
+            c["zones"] = [{"id": "vpn", "name": "VPN"}]
+            c["tunnels"] = [{"name": "wg0", "zone": "vpn", "address": "10.8.0.1/24", "port": 51820}]
+            c["portal"] = {"tunnel": "wg0", "endpoint": "vpn.example.com"}
+        commit(portal)
+        api("POST", "login", bob, portal=True)
+        api("POST", "devices", {"name": "Phone", "public_key": "TrMvSoP4jYQlY6RIzBgbssQqY3vxI2Pi+y71lOWWXX0="}, portal=True)
+        firewall.wait_until_succeeds("wg show wg0 peers | grep -q TrMvSoP4", timeout=10)
+        directory.succeed(
+            "LDAPTLS_REQCERT=never ${pkgs.openldap}/bin/ldapdelete -x -H ldaps://127.0.0.1 "
+            "-D cn=fw,dc=example,dc=com -w 'service secret' uid=bob,dc=example,dc=com"
+        )
+        # It asks soon after a start, then every five minutes.
+        firewall.succeed("systemctl restart phoenixd")
+        firewall.wait_for_open_port(443)
+        firewall.wait_until_fails("wg show wg0 peers | grep -q TrMvSoP4", timeout=60)
+        assert refused(bob).endswith("401")
+
+    with subtest("without the directory, local administrators and the console remain"):
         directory.succeed("systemctl stop openldap")
         assert refused(bob).endswith("503")
         password = firewall.succeed("phoenixd reset-admin").split(" / ")[1].strip()

@@ -3,14 +3,14 @@
 use crate::{
     access::{self, Rights},
     accounts::{self, Account, Accounts, Service, User},
-    capture,
+    capture, devices,
     diff::diff,
     directory, ha,
     health::{self, Alerts, Reading},
     leases,
     logs::{self, Filter},
     lookup::{self, Question},
-    model::{Config, HostPort, Protocol},
+    model::{Config, HostPort, Protocol, PublicKey},
     pair::{self, Pair},
     release,
     store::{self, Apply, Store, now},
@@ -18,7 +18,7 @@ use crate::{
     system, totp, wireguard,
 };
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     body::{Body as HttpBody, Bytes},
     extract::{
         ConnectInfo, DefaultBodyLimit, FromRequestParts, Path, Query, Request, State,
@@ -44,7 +44,13 @@ use std::{
 };
 use tokio::sync::{Semaphore, SemaphorePermit, mpsc};
 
+mod portal;
+use portal::InPortal;
+pub use portal::router as portal_router;
+
 const COOKIE: &str = "phoenix_session";
+/// Browsers send cookies to every port of a host.
+const PORTAL_COOKIE: &str = "phoenix_portal";
 
 pub struct App<A> {
     pub store: Mutex<Store<A>>,
@@ -153,9 +159,14 @@ pub struct Admin {
     token: String,
 }
 
-fn token(h: &HeaderMap) -> Option<&str> {
-    let cookies = h.get(header::COOKIE)?.to_str().ok()?;
-    cookies.split("; ").find_map(|c| c.strip_prefix(COOKIE)?.strip_prefix('='))
+fn cookie(portal: bool) -> &'static str {
+    if portal { PORTAL_COOKIE } else { COOKIE }
+}
+
+fn token(h: &HeaderMap, portal: bool) -> Option<&str> {
+    // With HTTP/2 every cookie may have a header of its own.
+    let mut cookies = h.get_all(header::COOKIE).iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split("; "));
+    cookies.find_map(|c| c.strip_prefix(cookie(portal))?.strip_prefix('='))
 }
 
 /// Like [`Admin`], but may still have to set up login codes (second value).
@@ -175,14 +186,19 @@ impl<A: Apply + Send + 'static> FromRequestParts<Arc<App<A>>> for Session {
     type Rejection = ApiError;
     async fn from_request_parts(p: &mut Parts, app: &Arc<App<A>>) -> Result<Self, ApiError> {
         let denied = || ApiError::new(StatusCode::UNAUTHORIZED, "not logged in");
-        let bearer = p.headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()?.strip_prefix("Bearer "));
+        let portal = p.extensions.get::<InPortal>().is_some();
+        // Tokens are for programs, which have no business in the portal.
+        let bearer = p.headers.get(header::AUTHORIZATION).filter(|_| !portal).and_then(|v| v.to_str().ok()?.strip_prefix("Bearer "));
         let is_api = bearer.is_some();
-        let token = bearer.or_else(|| token(&p.headers)).ok_or_else(denied)?.to_string();
+        let token = bearer.or_else(|| token(&p.headers, portal)).ok_or_else(denied)?.to_string();
         let source = p.extensions.get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip().to_string()).unwrap_or_default();
         blocking(app, move |app| {
             let config = lock(&app.store).running()?;
             let mut a = lock(&app.accounts);
-            let account = if is_api { a.token(&token)? } else { a.session(&token, now(), &config)? }.ok_or_else(denied)?;
+            let account = if is_api { a.token(&token)? } else { a.session(&token, now(), &config, portal)? }.ok_or_else(denied)?;
+            if account.role == access::VPN && !portal {
+                return Err(only_portal());
+            }
             let missing = config.require_codes && !is_api && !a.has_mfa(&account.name)?;
             drop(a);
             let rights = access::rights(&account.role, &config);
@@ -190,6 +206,10 @@ impl<A: Apply + Send + 'static> FromRequestParts<Arc<App<A>>> for Session {
         })
         .await
     }
+}
+
+fn only_portal() -> ApiError {
+    ApiError::forbidden("this account can only use the VPN portal")
 }
 
 impl Admin {
@@ -259,6 +279,8 @@ pub fn router<A: Apply + Send + 'static>(app: Arc<App<A>>) -> Router {
         .route("/capture", get(packet_capture::<A>))
         .route("/leases", get(dhcp_leases::<A>))
         .route("/vpn", get(vpn::<A>))
+        .route("/devices", get(portal::all_devices::<A>))
+        .route("/devices/{id}", delete(portal::delete_device::<A>))
         .route("/ospf", get(ospf::<A>))
         .route("/ospf/password", put(set_ospf_password::<A>))
         .route("/hits", get(hits::<A>))
@@ -460,18 +482,39 @@ impl<E: Into<ApiError>> From<E> for LoginError {
 }
 
 // JSON bodies need the JSON content type, which other sites cannot send here.
-async fn login<A: Apply + Send + 'static>(State(app): Ctx<A>, ConnectInfo(from): ConnectInfo<SocketAddr>, body: Body<Login>) -> Reply {
+async fn login<A: Apply + Send + 'static>(
+    State(app): Ctx<A>,
+    ConnectInfo(from): ConnectInfo<SocketAddr>,
+    portal: Option<Extension<InPortal>>,
+    body: Body<Login>,
+) -> Reply {
     let Json(l) = body?;
+    let portal = portal.is_some();
     let source = from.ip().to_string();
     let user = check_login(&app, &l, &source).await;
     blocking(&app, move |app| {
+        let config = lock(&app.store).running()?;
         let mut a = lock(&app.accounts);
         let name: String = l.user.chars().take(64).collect();
-        let done = user.and_then(|u| Ok((u.account_name(), a.finish_login(&u, l.code.as_deref(), &source, now())?)));
+        let mut finish = |u: User| {
+            if portal && config.portal.tunnel.is_none() {
+                return Err(ApiError::forbidden("the VPN portal is off").into());
+            }
+            let token = a.finish_login(&u, l.code.as_deref(), &source, now(), portal)?;
+            if !portal && a.session(&token, now(), &config, portal)?.is_some_and(|x| x.role == access::VPN) {
+                a.logout(&token);
+                return Err(only_portal().into());
+            }
+            Ok((u.account_name(), token))
+        };
+        let done = user.and_then(&mut finish);
         match done {
             Ok((name, token)) => {
                 a.audit(&name, &source, "login", "")?;
-                Ok(([(header::SET_COOKIE, format!("{COOKIE}={token}; Path=/; HttpOnly; Secure; SameSite=Strict"))], Json(json!({})))
+                Ok((
+                    [(header::SET_COOKIE, format!("{}={token}; Path=/; HttpOnly; Secure; SameSite=Strict", cookie(portal)))],
+                    Json(json!({})),
+                )
                     .into_response())
             }
             Err(LoginError(e, reason)) => {
@@ -486,11 +529,14 @@ async fn login<A: Apply + Send + 'static>(State(app): Ctx<A>, ConnectInfo(from):
     .await
 }
 
-async fn logout<A: Apply + Send + 'static>(State(app): Ctx<A>, Session(admin, _): Session) -> Reply {
+async fn logout<A: Apply + Send + 'static>(State(app): Ctx<A>, portal: Option<Extension<InPortal>>, Session(admin, _): Session) -> Reply {
     blocking(&app, move |app| {
         admin.audit(app, "logout", "")?;
         lock(&app.accounts).logout(&admin.token);
-        Ok(([(header::SET_COOKIE, format!("{COOKIE}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Strict"))], Json(json!({})))
+        Ok((
+            [(header::SET_COOKIE, format!("{}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Strict", cookie(portal.is_some())))],
+            Json(json!({})),
+        )
             .into_response())
     })
     .await
@@ -685,6 +731,7 @@ async fn vpn<A: Apply + Send + 'static>(State(app): Ctx<A>, _: Admin) -> Reply {
         let failed = |e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e);
         let c = lock(&app.store).running()?;
         let key = lock(&app.accounts).vpn_key()?;
+        let c = devices::with_devices(&c, &lock(&app.accounts).devices()?);
         let seen = if c.tunnels.is_empty() { HashMap::new() } else { system::vpn_peers().map_err(failed)? };
         ok(json!({"public_key": wireguard::public_key(&key).map_err(failed)?, "peers": wireguard::status(&c, &seen, now())}))
     })
@@ -1170,6 +1217,94 @@ mod tests {
         bits.as_chunks::<8>().0.iter().map(|c| c.iter().fold(0, |n, b| n << 1 | b)).collect()
     }
 
+    #[test]
+    fn several_cookies() {
+        let mut h = HeaderMap::new();
+        assert_eq!(token(&h, true), None);
+        h.append(header::COOKIE, "x=1; phoenix_session=a".parse().unwrap());
+        h.append(header::COOKIE, "phoenix_portal=b".parse().unwrap());
+        assert_eq!((token(&h, false), token(&h, true)), (Some("a"), Some("b")));
+    }
+
+    #[tokio::test]
+    async fn vpn_portal() {
+        const KEYS: [&str; 3] = [
+            "xTIBA5rboUvnH4htodjb6e697QjLERt1NAB4mZqp8Dg=",
+            "TrMvSoP4jYQlY6RIzBgbssQqY3vxI2Pi+y71lOWWXX0=",
+            "gN65BkIKy1eCE9pP1wdc8ROUtkHLF2PfAqYdyYBz6EA=",
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), Fake, Config::empty("phoenix".parse().unwrap())).unwrap();
+        let mut a = Accounts::open(&dir.path().join("state.db"), Arc::default()).unwrap();
+        for (name, role) in [("root", "superuser"), ("ann", "vpn"), ("view", "readonly")] {
+            a.set(name, role, Some(PW)).unwrap();
+        }
+        let api_token = a.set_token("ci", "superuser").unwrap();
+        let state = Arc::new(App {
+            store: store.into(),
+            accounts: a.into(),
+            data: dir.path().into(),
+            syslog: Arc::default(),
+            alerts: Mutex::default(),
+            pair: Mutex::default(),
+        });
+        let (app, portal) = (router(state.clone()), portal_router(state.clone()));
+        let nobody = |app: &Router| Client { app: app.clone(), cookie: String::new() };
+        let ann = json!({"user": "ann", "password": PW});
+        nobody(&portal).expect(403, "POST", "login", ann.clone()).await;
+        nobody(&portal).expect(401, "GET", "devices", Value::Null).await;
+
+        let root = Client::login(&app, "root").await;
+        let on = |c: &mut Value| {
+            c["zones"] = json!([{"id": "vpn", "name": "VPN"}]);
+            c["tunnels"] = json!([{"name": "wg0", "zone": "vpn", "address": "10.8.0.1/24", "port": 51820}]);
+            c["peers"] = json!([{"id": "a", "name": "Branch", "tunnel": "wg0", "public_key": KEYS[0], "networks": ["10.8.0.2/32"]}]);
+            c["portal"] = json!({"tunnel": "wg0", "endpoint": "vpn.example.com", "max_devices": 1});
+        };
+        root.put(200, on).await;
+        root.expect(200, "POST", "commit", json!({})).await;
+
+        // Each login counts only where it was made.
+        nobody(&app).expect(403, "POST", "login", ann).await;
+        let ann = Client::login(&portal, "ann").await;
+        let elsewhere = Client { app: app.clone(), cookie: ann.cookie.replace(PORTAL_COOKIE, COOKIE) };
+        elsewhere.expect(401, "GET", "candidate", Value::Null).await;
+        let elsewhere = Client { app: portal.clone(), cookie: root.cookie.replace(COOKIE, PORTAL_COOKIE) };
+        elsewhere.expect(401, "GET", "devices", Value::Null).await;
+        Client { app: portal.clone(), cookie: format!("Bearer {api_token}") }.expect(401, "GET", "devices", Value::Null).await;
+        for path in ["candidate", "admins", "audit", "vpn"] {
+            assert_eq!(ann.call("GET", path, Value::Null, "").await.0, 404, "{path}");
+        }
+
+        let all = ann.expect(200, "GET", "devices", Value::Null).await;
+        assert_eq!((&all["endpoint"], &all["devices"]), (&json!("vpn.example.com:51820"), &json!([])));
+        for (name, key) in [("", KEYS[1]), ("a\nb", KEYS[1]), ("Phone", KEYS[0])] {
+            ann.expect(400, "POST", "devices", json!({"name": name, "public_key": key})).await;
+        }
+        ann.expect(422, "POST", "devices", json!({"name": "Phone", "public_key": "x"})).await;
+        let phone = ann.expect(200, "POST", "devices", json!({"name": "Phone", "public_key": KEYS[1]})).await;
+        assert_eq!(phone["address"], "10.8.0.3");
+        ann.expect(400, "POST", "devices", json!({"name": "Laptop", "public_key": KEYS[2]})).await;
+
+        // Nobody sees or removes the devices of others.
+        let path = format!("devices/{}", phone["id"].as_str().unwrap());
+        let view = Client::login(&portal, "view").await;
+        view.expect(400, "POST", "devices", json!({"name": "Mine", "public_key": KEYS[1]})).await;
+        assert_eq!(view.expect(200, "GET", "devices", Value::Null).await["devices"], json!([]));
+        view.expect(404, "DELETE", &path, Value::Null).await;
+        let view = Client::login(&app, "view").await;
+        assert_eq!(view.expect(200, "GET", "devices", Value::Null).await[0]["owner"], "ann");
+        view.expect(403, "DELETE", &path, Value::Null).await;
+        root.expect(200, "DELETE", &path, Value::Null).await;
+        assert_eq!(ann.expect(200, "GET", "devices", Value::Null).await["devices"], json!([]));
+
+        // Devices go with their owner.
+        ann.expect(200, "POST", "devices", json!({"name": "Phone", "public_key": KEYS[1]})).await;
+        root.expect(200, "DELETE", "admins/ann", Value::Null).await;
+        ann.expect(401, "GET", "devices", Value::Null).await;
+        assert_eq!(root.expect(200, "GET", "devices", Value::Null).await, json!([]));
+    }
+
     #[tokio::test]
     async fn standby_takes_no_changes() {
         let dir = tempfile::tempdir().unwrap();
@@ -1263,6 +1398,7 @@ mod tests {
             "audit",
             "interfaces",
             "vpn",
+            "devices",
             "ospf",
             "traffic",
             "hits",

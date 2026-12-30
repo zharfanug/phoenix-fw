@@ -34,15 +34,16 @@ fn read(dir: &Path, prefix: &str, out: &mut Files) -> io::Result<()> {
     Ok(())
 }
 
-pub fn router(dir: &Path) -> io::Result<Router> {
+/// `index` is what `/` shows.
+pub fn router(dir: &Path, index: &'static str) -> io::Result<Router> {
     let mut files = Files::new();
     read(dir, "", &mut files)?;
     let files = Arc::new(files);
-    Ok(Router::new().fallback(get(move |uri: Uri| async move { reply(&files, uri.path()) })))
+    Ok(Router::new().fallback(get(move |uri: Uri| async move { reply(&files, uri.path(), index) })))
 }
 
-fn reply(files: &Files, path: &str) -> Response {
-    let path = if path == "/" { "/index.html" } else { path };
+fn reply(files: &Files, path: &str, index: &str) -> Response {
+    let path = if path == "/" { index } else { path };
     let Some((mime, body)) = files.get(path) else { return StatusCode::NOT_FOUND.into_response() };
     // Names under assets contain a hash of the content.
     let cache = if path.starts_with("/assets/") { "max-age=31536000, immutable" } else { "no-cache" };
@@ -71,10 +72,10 @@ mod tests {
         fs::write(d.path().join("assets/a.js"), "x").unwrap();
         let mut f = Files::new();
         read(d.path(), "", &mut f).unwrap();
-        assert_eq!(reply(&f, "/").headers()["content-type"], "text/html; charset=utf-8");
-        assert_eq!(reply(&f, "/assets/a.js").status(), 200);
+        assert_eq!(reply(&f, "/", "/index.html").headers()["content-type"], "text/html; charset=utf-8");
+        assert_eq!(reply(&f, "/assets/a.js", "/index.html").status(), 200);
         for p in ["/assets", "/../etc/passwd", "/assets/../index.html", "/%2e%2e/etc/passwd"] {
-            assert_eq!(reply(&f, p).status(), 404, "{p}");
+            assert_eq!(reply(&f, p, "/index.html").status(), 404, "{p}");
         }
     }
 }

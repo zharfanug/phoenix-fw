@@ -1,6 +1,6 @@
 #!/bin/sh
 # Run Nix in a container with KVM, for hosts without Nix.
-#   nix/run.sh check           boot test networks: gateway, administrators, a pair, VPN, OSPF
+#   nix/run.sh check           boot test networks: gateway, administrators, a pair, VPN and its portal, OSPF
 #   nix/run.sh image           build result/phoenix-fw.qcow2 (Proxmox)
 #   nix/run.sh ova             build result/phoenix-fw.ova (vSphere)
 #   nix/run.sh upgrade <key>   build result/phoenix-fw.upgrade, signed with this private key

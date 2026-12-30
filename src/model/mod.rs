@@ -48,6 +48,8 @@ pub struct Config {
     #[serde(default)]
     pub ospf_interfaces: Vec<OspfInterface>,
     #[serde(default)]
+    pub portal: Portal,
+    #[serde(default)]
     pub addresses: Vec<Address>,
     #[serde(default)]
     pub address_groups: Vec<Group>,
@@ -83,6 +85,7 @@ impl Config {
             routes: vec![],
             ospf: Ospf::default(),
             ospf_interfaces: vec![],
+            portal: Portal::default(),
             addresses: vec![],
             address_groups: vec![],
             services: vec![],
@@ -317,6 +320,8 @@ pub enum LocalService {
     Ssh,
     Dns,
     Dhcp,
+    /// The VPN portal.
+    Portal,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -326,6 +331,30 @@ pub struct Route {
     pub gateway: Ipv4Addr,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metric: Option<u32>,
+}
+
+/// Where people with the role `vpn` connect their own devices. Off without a
+/// tunnel.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Portal {
+    /// Devices get addresses in the network of this one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tunnel: Option<TunnelName>,
+    /// How devices reach the firewall. Without a port, that of the tunnel.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<HostPort>,
+    /// What devices send into the tunnel. Empty: everything.
+    pub networks: Vec<Cidr>,
+    pub dns: Vec<Ipv4Addr>,
+    /// For each person.
+    pub max_devices: u8,
+}
+
+impl Default for Portal {
+    fn default() -> Self {
+        Portal { tunnel: None, endpoint: None, networks: vec![], dns: vec![], max_devices: 5 }
+    }
 }
 
 /// Learns routes from neighbours, and tells them ours. The password is not

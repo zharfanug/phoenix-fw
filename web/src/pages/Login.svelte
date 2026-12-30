@@ -2,6 +2,7 @@
   import { ApiError, call, errorText } from "../lib/api";
   import { session } from "../lib/state.svelte";
 
+  let { title = "Phoenix FW", onlogin = () => session.start() }: { title?: string; onlogin?: () => Promise<void> } = $props();
   let user = $state("");
   let password = $state("");
   let code = $state("");
@@ -15,7 +16,7 @@
     error = "";
     try {
       await call("POST", "login", { user, password, code: code || undefined });
-      await session.start();
+      await onlogin();
     } catch (x) {
       if (x instanceof ApiError && x.codeNeeded) askCode = true;
       else error = errorText(x);
@@ -26,7 +27,7 @@
 </script>
 
 <form class="login" onsubmit={submit}>
-  <h1>Phoenix FW</h1>
+  <h1>{title}</h1>
   <label>User name <input name="username" autocomplete="username" required bind:value={user} /></label>
   <label>Password <input name="password" type="password" autocomplete="current-password" required bind:value={password} /></label>
   {#if askCode}

@@ -134,6 +134,37 @@ in
         laptop.succeed("ping -c1 -W2 10.8.0.1")
         connected(west, "Laptop")
 
+    with subtest("the portal"):
+        api("PUT", "admins/ann", {"role": "vpn", "password": "correct horse battery"}, machine=west)
+        laptop.fail("curl -sSk --max-time 3 https://198.51.100.1:4443/")
+        def portal(c):
+            c["portal"] = {"tunnel": "wg0", "endpoint": "198.51.100.1", "networks": ["10.8.0.0/24", "10.1.0.0/24"]}
+            c["interfaces"][2]["allow"] = ["portal"]
+        commit(portal, machine=west)
+        assert "/assets/portal" in laptop.succeed("curl -sSk --max-time 5 https://198.51.100.1:4443/")
+        laptop.fail("curl -sSk --max-time 3 https://198.51.100.1/")
+
+        def ask(method, path, body=None):
+            laptop.succeed("cat > /tmp/body <<'EOF'\n" + json.dumps(body) + "\nEOF")
+            return json.loads(laptop.succeed(
+                f"curl -sSk --max-time 20 --fail-with-body -b /tmp/jar -c /tmp/jar -X {method} -H 'Content-Type: application/json' "
+                f"-d @/tmp/body https://198.51.100.1:4443/api/v1/{path}"))
+        ask("POST", "login", {"user": "ann", "password": "correct horse battery"})
+        laptop.succeed("umask 077; wg genkey > /tmp/key2; wg pubkey < /tmp/key2 > /tmp/pub2")
+        device = ask("POST", "devices", {"name": "Phone", "public_key": laptop.succeed("cat /tmp/pub2").strip()})
+        server = ask("GET", "devices")
+        assert server["public_key"] == west_key and server["endpoint"] == "198.51.100.1:51820", server
+        # Another device at the same place: the laptop with a second key.
+        laptop.succeed(f"wg set wg0 private-key /tmp/key2 && ip addr flush dev wg0 && ip addr add {device['address']}/24 dev wg0 && ip route replace 10.1.0.0/24 dev wg0")
+        laptop.wait_until_succeeds("curl -sf --max-time 5 http://10.1.0.10/ >/dev/null", timeout=30)
+        connected(west, "ann - Phone")
+        # The tunnel to the other site stays.
+        office.succeed("ping -c1 -W2 10.2.0.10")
+        ask("DELETE", f"devices/{device['id']}")
+        laptop.wait_until_fails("curl -sf --max-time 3 http://10.1.0.10/", timeout=20)
+        laptop.succeed("wg set wg0 private-key /tmp/key && ip addr flush dev wg0 && ip addr add 10.8.0.9/24 dev wg0 && ip route replace 10.1.0.0/24 dev wg0")
+        laptop.wait_until_succeeds("curl -sf --max-time 5 http://10.1.0.10/ >/dev/null", timeout=30)
+
     with subtest("the log knows the zone"):
         for _ in range(15):
             log = api("GET", "traffic?limit=50", machine=west)[0]
@@ -159,7 +190,7 @@ in
         commit(disable, machine=west)
         laptop.wait_until_fails("curl -sf --max-time 3 http://10.1.0.10/", timeout=20)
         def remove(c):
-            c["peers"], c["tunnels"] = [], []
+            c["peers"], c["tunnels"], c["portal"] = [], [], {}
         commit(remove, machine=west)
         west.fail("ip link show wg0")
         west.fail("ls /run/phoenix/*.key")

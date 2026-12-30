@@ -4,6 +4,7 @@ pub mod access;
 pub mod accounts;
 pub mod api;
 pub mod capture;
+pub mod devices;
 pub mod diff;
 pub mod directory;
 pub mod first_boot;

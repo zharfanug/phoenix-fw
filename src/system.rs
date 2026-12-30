@@ -4,6 +4,7 @@
 //! running version, so a stale file can never win.
 
 use crate::{
+    devices::with_devices,
     ha, leases,
     lookup::Hop,
     model::*,
@@ -219,6 +220,7 @@ impl System {
     /// Creates, changes and removes tunnels. Those that stay keep their
     /// connections.
     fn set_tunnels(&mut self, c: &Config, active: bool) -> Result<(), String> {
+        let c = &with_devices(c, &self.secrets.devices);
         let list = run("ip", &["-j", "link", "show", "type", "wireguard"])?;
         // It prints nothing at all when there are none.
         let list: Vec<Value> = if list.trim().is_empty() { vec![] } else { serde_json::from_str(&list).map_err(|e| format!("ip: {e}"))? };

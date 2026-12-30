@@ -2,7 +2,7 @@
 //! anything. It follows the ruleset that [`crate::nft`] writes, and
 //! `tests/packets.rs` compares the two with real packets.
 
-use crate::{model::*, nft::expand};
+use crate::{devices, model::*, nft::expand};
 use serde::Serialize;
 use std::{
     collections::{BTreeSet, HashMap},
@@ -181,6 +181,7 @@ impl Lookup<'_> {
             LocalService::Ssh => (self.q.protocol, port) == (Protocol::Tcp, Some(22)),
             LocalService::Dns => self.q.protocol != Protocol::Icmp && port == Some(53),
             LocalService::Dhcp => (self.q.protocol, port) == (Protocol::Udp, Some(67)),
+            LocalService::Portal => self.c.portal.tunnel.is_some() && (self.q.protocol, port) == (Protocol::Tcp, Some(devices::PORT)),
         })
     }
 }

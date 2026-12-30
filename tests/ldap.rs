@@ -3,8 +3,9 @@
 //! Needs slapd, so it only runs through tests/run.sh.
 
 use phoenixd::{
+    devices,
     directory::{self, Error, Found},
-    model::Ldap,
+    model::{Config, Ldap},
 };
 use serde_json::{Value, json};
 use std::{
@@ -127,6 +128,15 @@ async fn real_directory() {
     ] {
         assert_eq!(directory::find(&c, SECRET, user, Some(password)).await, Err(Error::WrongLogin), "{user:?} {password:?}");
     }
+
+    // Who still has a role may keep VPN devices.
+    let mut config = Config::empty("fw".parse().unwrap());
+    config.ldap = c.clone();
+    config.ldap_groups = serde_json::from_value(json!([{"group": "CN=Net Admins,DC=example,DC=com", "role": "vpn"}])).unwrap();
+    for (owner, want) in [("ldap:bob", Some(true)), ("ldap:eve", Some(false)), ("ldap:gone", Some(false))] {
+        assert_eq!(devices::may_connect(&config, SECRET, owner).await, want, "{owner}");
+    }
+    assert_eq!(devices::may_connect(&config, "wrong", "ldap:bob").await, None);
 
     let mut starttls = with("tls", json!("starttls"));
     starttls.servers = vec!["localhost:3890".parse().unwrap()];

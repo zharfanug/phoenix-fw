@@ -19,7 +19,7 @@ impl Config {
             &mut p,
         );
         unique("role", self.roles.iter().map(|r| (&r.id, &r.name)), &mut p);
-        for r in self.roles.iter().filter(|r| [access::SUPERUSER, access::READONLY].contains(&r.id.to_string().as_str())) {
+        for r in self.roles.iter().filter(|r| access::BUILT_IN.contains(&r.id.to_string().as_str())) {
             p.push(format!("role \"{}\": {} is built in", r.name, r.id));
         }
         unique("rule", self.policy.iter().map(|r| (&r.id, &r.name)), &mut p);
@@ -36,6 +36,7 @@ impl Config {
         self.check_tunnels(&zones, &mut p);
         self.check_routes(&mut p);
         self.check_ospf(&mut p);
+        self.check_portal(&mut p);
         self.check_objects(&mut p);
         check_groups(&self.address_groups, &addresses, &mut p);
         check_groups(&self.service_groups, &services, &mut p);
@@ -83,7 +84,7 @@ impl Config {
     }
 
     pub fn has_role(&self, role: &str) -> bool {
-        [access::SUPERUSER, access::READONLY].contains(&role) || self.roles.iter().any(|r| r.id.to_string() == role)
+        access::BUILT_IN.contains(&role) || self.roles.iter().any(|r| r.id.to_string() == role)
     }
 
     fn check_interfaces(&self, zones: &HashSet<&Id>, p: &mut Vec<String>) {
@@ -249,6 +250,21 @@ impl Config {
         }
     }
 
+    fn check_portal(&self, p: &mut Vec<String>) {
+        let Some(name) = &self.portal.tunnel else { return };
+        match self.tunnels.iter().find(|t| t.name == *name) {
+            None => p.push(format!("VPN portal: unknown tunnel {name}")),
+            Some(t) if t.address.len > 30 => p.push(format!("VPN portal: {} has no room for devices", t.address.network())),
+            Some(_) => {}
+        }
+        if self.portal.endpoint.is_none() {
+            p.push("VPN portal: the address where devices reach this firewall is missing".into());
+        }
+        for n in self.portal.networks.iter().filter(|n| **n != n.network()) {
+            p.push(format!("VPN portal: did you mean {}?", n.network()));
+        }
+    }
+
     fn check_ospf(&self, p: &mut Vec<String>) {
         let mut seen = HashSet::new();
         for i in &self.ospf_interfaces {
@@ -267,7 +283,8 @@ impl Config {
             if i.dead_seconds.is_some_and(|s| s < 4 || s % 4 != 0) {
                 p.push(format!("{w}: the time must be a multiple of 4 seconds"));
             }
-            let peers = self.peers.iter().filter(|x| !x.disabled && x.tunnel.nic() == i.interface).count();
+            let peers = self.peers.iter().filter(|x| !x.disabled && x.tunnel.nic() == i.interface).count()
+                + usize::from(self.portal.tunnel.as_ref().is_some_and(|t| t.nic() == i.interface)) * 2;
             if self.tunnel(&i.interface).is_some() && !i.passive && peers > 1 {
                 p.push(format!("{w}: the tunnel may have only one peer, because any network can be behind it"));
             }

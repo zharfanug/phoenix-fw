@@ -7,6 +7,7 @@ use phoenixd::{
     access::SUPERUSER,
     accounts::{self, Accounts, MIN_PASSWORD},
     api::{self, App},
+    devices,
     first_boot::{Password, Settings},
     health::{self, Alerts, Reading},
     logs::{self, Names},
@@ -20,6 +21,7 @@ use phoenixd::{
     web,
 };
 use std::{
+    collections::BTreeSet,
     error::Error,
     fmt::Display,
     fs,
@@ -133,7 +135,17 @@ async fn serve() -> Res {
     let tls = tls(&data.join("tls-cert.pem"), &data.join("tls-key.pem")).await?;
     println!("listening on port {}", LISTEN.1);
     let web = std::env::var("PHOENIX_WEB").map_err(|_| "PHOENIX_WEB must name the directory of the web interface")?;
-    let router = api::router(app.clone()).merge(web::router(Path::new(&web))?);
+    let portal = api::portal_router(app.clone()).merge(web::router(Path::new(&web), "/portal.html")?);
+    let listener = TcpListener::bind(SocketAddr::from((LISTEN.0, devices::PORT)))?;
+    listener.set_nonblocking(true)?;
+    let portal = axum_server::from_tcp_rustls(listener, tls.clone())?.serve(portal.into_make_service_with_connect_info::<SocketAddr>());
+    tokio::spawn(async move {
+        if let Err(e) = portal.await {
+            eprintln!("the VPN portal stopped: {e}");
+        }
+    });
+    tokio::spawn(check_owners(app.clone()));
+    let router = api::router(app.clone()).merge(web::router(Path::new(&web), "/index.html")?);
     let service = router.into_make_service_with_connect_info::<SocketAddr>();
     let listener = TcpListener::bind(SocketAddr::from(LISTEN))?;
     listener.set_nonblocking(true)?;
@@ -217,6 +229,37 @@ fn follow_pair(app: &App<System>) {
             eprintln!("comparing with the other firewall failed: {e}, trying again");
         }
         last = error;
+    }
+}
+
+/// Blocks the devices of people who have left the directory.
+async fn check_owners(app: Arc<App<System>>) {
+    let mut wait = 20;
+    loop {
+        tokio::time::sleep(Duration::from_secs(wait)).await;
+        wait = 300;
+        let now = {
+            let Ok(c) = lock(&app.store).running() else { continue };
+            // Changes on the standby firewall would be lost.
+            if lock(&app.pair).status.changes_belong_to().is_some() {
+                continue;
+            }
+            let a = lock(&app.accounts);
+            let (Ok(all), Ok(secret)) = (a.devices(), a.password_of(accounts::Service::Ldap)) else { continue };
+            let owners: BTreeSet<_> = all.into_iter().map(|d| d.owner).filter(|o| o.starts_with("ldap:")).collect();
+            (c, secret, owners)
+        };
+        let (c, secret, owners) = now;
+        for owner in owners {
+            let Some(allowed) = devices::may_connect(&c, &secret, &owner).await else { continue };
+            let mut a = lock(&app.accounts);
+            let what = if allowed { "VPN devices allowed again" } else { "VPN devices blocked" };
+            let result =
+                a.block_devices(&owner, !allowed).and_then(|new| if new { a.event(Severity::Notice, what, &owner) } else { Ok(()) });
+            if let Err(e) = result {
+                eprintln!("{what}: {owner}: {e}");
+            }
+        }
     }
 }
 

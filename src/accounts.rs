@@ -1,6 +1,7 @@
 //! Local administrators and the audit log, in `state.db`.
 
 use crate::{
+    devices::Device,
     directory,
     model::Config,
     store::{Secrets, now},
@@ -101,6 +102,8 @@ pub struct Shared {
     tokens: Vec<(String, String, Vec<u8>)>,
     mfa: Vec<(String, Vec<u8>, u64)>,
     secrets: Vec<(String, String)>,
+    #[serde(default)]
+    devices: Vec<Device>,
 }
 
 /// How to talk to the other firewall of a pair.
@@ -137,6 +140,8 @@ struct Session {
     expires: u64,
     /// Never moves.
     ends: u64,
+    /// Counts only in the VPN portal.
+    portal: bool,
     /// Codes being set up.
     new_mfa: Option<[u8; 20]>,
 }
@@ -176,6 +181,11 @@ fn matches(password: &str, hash: &str) -> bool {
     PasswordHash::new(hash).is_ok_and(|h| Argon2::default().verify_password(password.as_bytes(), &h).is_ok())
 }
 
+fn insert_device(db: &Connection, d: &Device) -> rusqlite::Result<()> {
+    let sql = "INSERT INTO device VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)";
+    db.execute(sql, params![d.id, d.owner, d.name, d.public_key.to_string(), d.address.to_string(), d.created, d.blocked]).map(drop)
+}
+
 fn token_key(token: &str) -> [u8; 32] {
     Sha256::digest(token.as_bytes()).into()
 }
@@ -201,6 +211,9 @@ impl Accounts {
              CREATE TABLE IF NOT EXISTS token (name TEXT PRIMARY KEY, role TEXT NOT NULL, hash BLOB NOT NULL UNIQUE) STRICT;
              CREATE TABLE IF NOT EXISTS mfa (name TEXT PRIMARY KEY, secret BLOB NOT NULL, last INTEGER NOT NULL) STRICT;
              CREATE TABLE IF NOT EXISTS secret (name TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
+             CREATE TABLE IF NOT EXISTS device (
+                 id TEXT PRIMARY KEY, owner TEXT NOT NULL, name TEXT NOT NULL, public_key TEXT NOT NULL UNIQUE,
+                 address TEXT NOT NULL UNIQUE, created INTEGER NOT NULL, blocked INTEGER NOT NULL) STRICT;
              CREATE TABLE IF NOT EXISTS own (name TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
              CREATE TABLE IF NOT EXISTS audit (
                  id INTEGER PRIMARY KEY, time INTEGER NOT NULL, user TEXT NOT NULL,
@@ -260,6 +273,7 @@ impl Accounts {
             tokens: all(&self.db, "SELECT name, role, hash FROM token ORDER BY name", |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?,
             mfa: all(&self.db, "SELECT name, secret, last FROM mfa ORDER BY name", |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?,
             secrets: all(&self.db, "SELECT name, value FROM secret ORDER BY name", |r| Ok((r.get(0)?, r.get(1)?)))?,
+            devices: self.devices()?,
         })
     }
 
@@ -273,7 +287,7 @@ impl Accounts {
         // A code that was used here must stay used.
         let used: HashMap<_, _> = self.shared()?.mfa.into_iter().map(|(name, secret, last)| ((name, secret), last)).collect();
         let t = self.db.transaction()?;
-        t.execute_batch("DELETE FROM admin; DELETE FROM token; DELETE FROM mfa; DELETE FROM secret;")?;
+        t.execute_batch("DELETE FROM admin; DELETE FROM token; DELETE FROM mfa; DELETE FROM secret; DELETE FROM device;")?;
         for (name, role, hash) in &s.admins {
             t.execute("INSERT INTO admin VALUES (?1, ?2, ?3)", [name, role, hash])?;
         }
@@ -286,6 +300,9 @@ impl Accounts {
         }
         for (name, value) in &s.secrets {
             t.execute("INSERT INTO secret VALUES (?1, ?2)", [name, value])?;
+        }
+        for d in &s.devices {
+            insert_device(&t, d)?;
         }
         let revision = serde_json::to_string(&s.revision).map_err(|e| Error::Database(e.to_string()))?;
         t.execute("INSERT OR REPLACE INTO own VALUES ('revision', ?1)", [revision])?;
@@ -384,6 +401,7 @@ impl Accounts {
             return Err(Error::Refused("there is no such administrator".into()));
         }
         self.db.execute("DELETE FROM mfa WHERE name = ?1", [name])?;
+        self.db.execute("DELETE FROM device WHERE owner = ?1", [name])?;
         self.changed()?;
         self.sessions.retain(|_, s| s.user != name);
         Ok(())
@@ -432,7 +450,7 @@ impl Accounts {
 
     /// The second half of a login, after the password was right: asks for the
     /// code if there is one, and returns a session token.
-    pub fn finish_login(&mut self, user: &User, code: Option<&str>, source: &str, now: u64) -> Result<String> {
+    pub fn finish_login(&mut self, user: &User, code: Option<&str>, source: &str, now: u64, portal: bool) -> Result<String> {
         let name = user.account_name();
         if self.has_mfa(&name)? {
             match code.filter(|c| !c.trim().is_empty()) {
@@ -450,15 +468,15 @@ impl Accounts {
             User::Directory(_, groups) => (Some(groups.clone()), now + DIRECTORY_SECONDS),
         };
         let token = random_text();
-        self.sessions.insert(token_key(&token), Session { user: name, groups, expires: now + IDLE_SECONDS, ends, new_mfa: None });
+        self.sessions.insert(token_key(&token), Session { user: name, groups, expires: now + IDLE_SECONDS, ends, portal, new_mfa: None });
         Ok(token)
     }
 
     /// The administrator behind a token. Each use extends the session. The role
     /// of someone from the directory follows the current group list.
-    pub fn session(&mut self, token: &str, now: u64, c: &Config) -> Result<Option<Account>> {
+    pub fn session(&mut self, token: &str, now: u64, c: &Config, portal: bool) -> Result<Option<Account>> {
         let (name, groups) = match self.sessions.get_mut(&token_key(token)) {
-            Some(s) if s.expires > now && s.ends > now => {
+            Some(s) if s.portal == portal && s.expires > now && s.ends > now => {
                 s.expires = now + IDLE_SECONDS;
                 (s.user.clone(), s.groups.clone())
             }
@@ -553,7 +571,7 @@ impl Accounts {
     }
 
     pub fn secrets(&mut self) -> Result<Secrets> {
-        Ok(Secrets { vpn_key: self.vpn_key()?, ospf_password: self.password_of(Service::Ospf)? })
+        Ok(Secrets { vpn_key: self.vpn_key()?, ospf_password: self.password_of(Service::Ospf)?, devices: self.devices()? })
     }
 
     /// The private key of all WireGuard tunnels, which a pair shares. The first
@@ -567,6 +585,41 @@ impl Accounts {
         self.db.execute("INSERT INTO secret VALUES ('wireguard', ?1)", [&key])?;
         self.changed()?;
         Ok(key)
+    }
+
+    pub fn devices(&self) -> Result<Vec<Device>> {
+        let mut q = self.db.prepare("SELECT id, owner, name, public_key, address, created, blocked FROM device ORDER BY owner, name")?;
+        let rows = q.query_map([], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?, r.get(5)?, r.get(6)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, owner, name, key, address, created, blocked) = row?;
+            let damaged = || Error::Database("a VPN device is damaged".into());
+            let public_key = key.parse().map_err(|_| damaged())?;
+            out.push(Device { id, owner, name, public_key, address: address.parse().map_err(|_| damaged())?, created, blocked });
+        }
+        Ok(out)
+    }
+
+    pub fn add_device(&mut self, d: &Device) -> Result<()> {
+        insert_device(&self.db, d)?;
+        self.changed()
+    }
+
+    pub fn delete_device(&mut self, id: &str) -> Result<()> {
+        self.db.execute("DELETE FROM device WHERE id = ?1", [id])?;
+        self.changed()
+    }
+
+    /// Blocks the devices of someone, or allows them again. Returns whether
+    /// that changed anything.
+    pub fn block_devices(&mut self, owner: &str, blocked: bool) -> Result<bool> {
+        let n = self.db.execute("UPDATE device SET blocked = ?2 WHERE owner = ?1 AND blocked <> ?2", params![owner, blocked])?;
+        if n > 0 {
+            self.changed()?;
+        }
+        Ok(n > 0)
     }
 
     pub fn logout(&mut self, token: &str) {
@@ -619,11 +672,11 @@ mod tests {
     fn login(a: &mut Accounts, name: &str, password: &str, code: Option<&str>, source: &str, now: u64) -> Result<String> {
         a.attempt(source, now)?;
         a.check_password(name, password)?;
-        a.finish_login(&User::Local(name.into()), code, source, now)
+        a.finish_login(&User::Local(name.into()), code, source, now, false)
     }
 
     fn role(a: &mut Accounts, token: &str, now: u64) -> Option<String> {
-        a.session(token, now, &Config::empty("fw".parse().unwrap())).unwrap().map(|a| a.role)
+        a.session(token, now, &Config::empty("fw".parse().unwrap()), false).unwrap().map(|a| a.role)
     }
 
     #[test]
@@ -715,17 +768,17 @@ mod tests {
         .unwrap();
         // Has the name of a local superuser, but is someone else.
         let user = User::Directory("root".into(), vec!["cn=ops".into()]);
-        let t = a.finish_login(&user, None, "ip", 0).unwrap();
-        assert_eq!(a.session(&t, 1, &c).unwrap().unwrap(), Account { name: "ldap:root".into(), role: "readonly".into() });
+        let t = a.finish_login(&user, None, "ip", 0, false).unwrap();
+        assert_eq!(a.session(&t, 1, &c, false).unwrap().unwrap(), Account { name: "ldap:root".into(), role: "readonly".into() });
         c.ldap_groups[0].role = "superuser".parse().unwrap();
-        assert_eq!(a.session(&t, 2, &c).unwrap().unwrap().role, "superuser", "a new role counts at once");
+        assert_eq!(a.session(&t, 2, &c, false).unwrap().unwrap().role, "superuser", "a new role counts at once");
         for now in (0..DIRECTORY_SECONDS).step_by(1000) {
-            assert!(a.session(&t, now, &c).unwrap().is_some());
+            assert!(a.session(&t, now, &c, false).unwrap().is_some());
         }
-        assert_eq!(a.session(&t, DIRECTORY_SECONDS, &c).unwrap(), None, "however busy");
-        let t = a.finish_login(&user, None, "ip", 0).unwrap();
+        assert_eq!(a.session(&t, DIRECTORY_SECONDS, &c, false).unwrap(), None, "however busy");
+        let t = a.finish_login(&user, None, "ip", 0, false).unwrap();
         c.ldap_groups.clear();
-        assert_eq!(a.session(&t, 1, &c).unwrap(), None, "no role left");
+        assert_eq!(a.session(&t, 1, &c, false).unwrap(), None, "no role left");
     }
 
     #[test]
@@ -737,12 +790,25 @@ mod tests {
         a.delete("bob").unwrap();
         a.set_password_of(Service::Ldap, "secret").unwrap();
         assert!(a.set_password_of(Service::Ospf, "two words").is_err());
-        assert_eq!(a.revision().unwrap().0, start + 4);
+        let phone = Device {
+            id: "x".into(),
+            owner: "ldap:ann".into(),
+            name: "Phone".into(),
+            public_key: "xTIBA5rboUvnH4htodjb6e697QjLERt1NAB4mZqp8Dg=".parse().unwrap(),
+            address: [10, 8, 0, 3].into(),
+            created: 1,
+            blocked: false,
+        };
+        a.add_device(&phone).unwrap();
+        assert!(!a.block_devices("ldap:ann", false).unwrap(), "no change");
+        assert!(a.block_devices("ldap:ann", true).unwrap());
+        assert_eq!(a.revision().unwrap().0, start + 6);
 
         b.set_node(2).unwrap();
         let bob = login(&mut b, "bob", PW, None, "ip", 0).unwrap();
         b.replace(&a.shared().unwrap()).unwrap();
         assert_eq!(b.shared().unwrap(), a.shared().unwrap());
+        assert_eq!(b.devices().unwrap(), [Device { blocked: true, ..phone }]);
         assert_eq!((b.node().unwrap(), a.node().unwrap()), (2, 1), "not shared");
         assert_eq!(role(&mut b, &bob, 0), None, "deleted");
         assert!(b.token(&token).unwrap().is_some());

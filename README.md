@@ -14,7 +14,8 @@ Status: early development, not ready for production.
 - Administrators from LDAP (FreeIPA, Active Directory) by group, login codes (TOTP)
 - Alerts, syslog forwarding (UDP, TCP, TLS), metrics for Prometheus
 - Two firewalls as a pair: when one fails, the other goes on with the same sessions
-- VPN between sites and for devices (WireGuard), OSPF, also through tunnels
+- VPN between sites and for devices (WireGuard), with a portal where people add their
+  own devices. OSPF, also through tunnels
 - Signed upgrades. A release that does not start is replaced by the old one
 - Web interface and REST API, administrators with roles, API tokens, audit log
 
@@ -60,6 +61,23 @@ so the policy decides what may pass.
 
 The private key stays on the firewall. It is in the backup of neither the
 configuration nor the versions, so a new firewall has a new key. A pair shares one.
+
+### Portal
+People can add their own phones and computers at `https://<firewall>:4443`.
+
+1. Under Network > VPN portal choose the tunnel, and the address where devices reach
+   this firewall.
+2. Allow `portal` on the interfaces where the page may be opened. It gives no way to
+   the administration, which is `https`.
+3. Give people an account: with the role `vpn` under Device > LDAP groups, or as a
+   local account under Device > Administrators. Other roles can use the portal too.
+4. Add rules from the zone of the tunnel, and commit.
+
+The browser makes the key of a device and shows it once, as a QR code and a file. The
+firewall only gets the public half. Devices work at once, without a commit, and are
+listed under Monitor > VPN devices. When the directory no longer gives someone a role,
+their devices are blocked within about five minutes. While no directory server answers,
+nothing changes.
 
 ## OSPF
 Add interfaces and tunnels under Network > OSPF interfaces. They need a zone. Networks

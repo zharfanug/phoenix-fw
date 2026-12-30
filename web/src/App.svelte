@@ -4,6 +4,7 @@
   import { session } from "./lib/state.svelte";
   import Admins from "./pages/Admins.svelte";
   import Codes from "./pages/Codes.svelte";
+  import Devices from "./pages/Devices.svelte";
   import Directory from "./pages/Directory.svelte";
   import Audit from "./pages/Audit.svelte";
   import Capture from "./pages/Capture.svelte";
@@ -103,6 +104,7 @@
         {#if page === "traffic"}<Traffic />
         {:else if page === "leases"}<Leases />
         {:else if page === "vpn"}<Vpn />
+        {:else if page === "devices"}<Devices />
         {:else if page === "routing"}<Routing />
         {:else if page === "health"}<Health />
         {:else if page === "capture"}<Capture />
@@ -111,7 +113,7 @@
         {:else if page === "releases"}<Releases />
         {:else if page === "admins"}<Admins />
         {:else if page === "audit"}<Audit />
-        {:else if page === "dns" || page === "device" || page === "syslog"}<Form {page} />
+        {:else if page === "dns" || page === "portal" || page === "device" || page === "syslog"}<Form {page} />
         {:else if page === "ha"}<Form {page} /><Pair />
         {:else if page === "ospf"}<Form {page} />{#if session.me.rights.superuser}<OspfPassword />{/if}
         {:else if page === "ldap"}<Form {page} />{#if session.me.rights.superuser}<Directory />{/if}

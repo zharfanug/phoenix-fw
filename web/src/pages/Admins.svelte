@@ -2,7 +2,7 @@
   import { call, errorText } from "../lib/api";
   import Dialog from "../lib/Dialog.svelte";
   import Fields from "../lib/Fields.svelte";
-  import type { Field, Option } from "../lib/sections";
+  import { vpnRole, type Field, type Option } from "../lib/sections";
   import { session, type Item } from "../lib/state.svelte";
 
   import Tokens from "./Tokens.svelte";
@@ -17,7 +17,7 @@
   let editing = $state<"new" | Admin | null>(null);
   let deleting = $state<Admin | null>(null);
 
-  const roles = (): Option[] => [["superuser", "superuser"], ["readonly", "readonly"], ...(session.config.roles ?? []).map((r: Item): Option => [r.id, r.name])];
+  const roles = (): Option[] => [["superuser", "superuser"], ["readonly", "readonly"], vpnRole, ...(session.config.roles ?? []).map((r: Item): Option => [r.id, r.name])];
   const fields: Field[] = $derived([
     ...(editing === "new" ? [{ key: "name", label: "User name", type: "text", required: true } as const] : []),
     { key: "role", label: "Role", type: "pick", options: roles },

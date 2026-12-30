@@ -40,6 +40,8 @@ const addresses = named("addresses", "address_groups");
 const services = named("services", "service_groups");
 
 const name: Field = { key: "name", label: "Name", type: "text", required: true };
+/** Built in, like superuser and readonly. */
+export const vpnRole: Option = ["vpn", "vpn (only the VPN portal)"];
 const disabled: Field = { key: "disabled", label: "Disabled", type: "flag", detail: true };
 const comment: Field = { key: "comment", label: "Comment", type: "text", detail: true };
 const match: Field[] = [
@@ -119,7 +121,7 @@ export const sections: Record<string, Section> = {
       { key: "address", label: "Address", type: "text", hint: "10.0.0.1/24. Only when fixed." },
       { key: "second_address", label: "Address of the second firewall", type: "text", detail: true, hint: "Only with high availability, on interfaces without a zone. In zones, the active firewall has the address." },
       { key: "mtu", label: "MTU", type: "number", detail: true },
-      { key: "allow", label: "Reachable here", type: "many", options: same("ping", "https", "ssh", "dns", "dhcp"), hint: "Services of the firewall itself." },
+      { key: "allow", label: "Reachable here", type: "many", options: same("ping", "https", "ssh", "dns", "dhcp", "portal"), hint: "Services of the firewall itself. “portal” is the VPN portal, on port 4443." },
       comment,
     ],
   },
@@ -134,7 +136,7 @@ export const sections: Record<string, Section> = {
       { key: "address", label: "Address", type: "text", required: true, hint: "10.8.0.1/24. A network of its own, with room for all peers." },
       { key: "port", label: "UDP port", type: "number", required: true },
       { key: "mtu", label: "MTU", type: "number", detail: true, hint: "Empty: 1420." },
-      { key: "allow", label: "Reachable here", type: "many", options: same("ping", "https", "ssh", "dns"), hint: "Services of the firewall itself." },
+      { key: "allow", label: "Reachable here", type: "many", options: same("ping", "https", "ssh", "dns", "portal"), hint: "Services of the firewall itself." },
       comment,
     ],
   },
@@ -152,6 +154,18 @@ export const sections: Record<string, Section> = {
       { key: "networks", label: "Networks", type: "lines", required: true, hint: "One per line. A device: its address in the tunnel, 10.8.0.2/32. A site: also the networks behind it." },
       { key: "keepalive", label: "Keepalive (seconds)", type: "number", detail: true, hint: "25 keeps the way open when this firewall is behind a NAT." },
       disabled,
+    ],
+  },
+  portal: {
+    tab: "Network",
+    title: "VPN portal",
+    area: "network",
+    fields: [
+      { key: "tunnel", label: "Tunnel", type: "pick", options: () => [["", "None (the portal is off)"], ...items("tunnels").map((t): Option => [t.name, t.name])], hint: "People add their own devices to it at https://this-firewall:4443, where an interface allows “portal”. They need an account with any role; “vpn” gives nothing else." },
+      { key: "endpoint", label: "Address for devices", type: "text", hint: "vpn.example.com or 192.0.2.1:51820. How devices reach this firewall from outside." },
+      { key: "networks", label: "Networks", type: "lines", hint: "One per line. What devices send through the VPN. Empty: everything." },
+      { key: "dns", label: "DNS servers", type: "lines", hint: "One per line. For the devices, such as the address of the tunnel, which then has to allow “dns”." },
+      { key: "max_devices", label: "Devices per person", type: "number", required: true },
     ],
   },
   zones: { tab: "Network", title: "Zones", area: "network", id: true, fresh: {}, fields: [name] },
@@ -272,7 +286,7 @@ export const sections: Record<string, Section> = {
     fresh: { role: "readonly" },
     fields: [
       { key: "group", label: "Group", type: "text", required: true, hint: "cn=admins,cn=groups,cn=accounts,dc=example,dc=com. The first line with a group of the user counts." },
-      { key: "role", label: "Role", type: "pick", options: () => [["superuser", "superuser"], ["readonly", "readonly"], ...named("roles")()] },
+      { key: "role", label: "Role", type: "pick", options: () => [["superuser", "superuser"], ["readonly", "readonly"], vpnRole, ...named("roles")()] },
     ],
   },
   syslog: {
@@ -295,6 +309,7 @@ export const otherPages: Record<string, { tab: string; title: string; superuser?
   traffic: { tab: "Monitor", title: "Traffic" },
   leases: { tab: "Monitor", title: "DHCP leases" },
   vpn: { tab: "Monitor", title: "VPN" },
+  devices: { tab: "Monitor", title: "VPN devices" },
   routing: { tab: "Monitor", title: "OSPF" },
   health: { tab: "Monitor", title: "System" },
   capture: { tab: "Monitor", title: "Packet capture", superuser: true },
