@@ -77,6 +77,7 @@ async fn serve() -> Res {
     let mut accounts = Accounts::open(&data.join("state.db"), syslog.clone())?;
     let mut store = Store::open(data, System::default(), Config::empty("phoenix".parse()?))?;
     store.system().set_node(accounts.node()?);
+    store.system().set_vpn_key(&accounts.vpn_key()?);
     let before = store.state().running;
     let mut works = true;
     if before == 0 {
@@ -125,6 +126,8 @@ async fn serve() -> Res {
     std::thread::spawn(move || watch(&timer));
     let timer = app.clone();
     std::thread::spawn(move || follow_pair(&timer));
+    let timer = app.clone();
+    std::thread::spawn(move || follow_vpn(&timer));
 
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let tls = tls(&data.join("tls-cert.pem"), &data.join("tls-key.pem")).await?;
@@ -159,6 +162,11 @@ fn watch(app: &App<System>) {
     for second in 1..=u64::MAX {
         std::thread::sleep(Duration::from_secs(1));
         let mut store = lock(&app.store);
+        // The other firewall of a pair may have sent its key.
+        match lock(&app.accounts).vpn_key() {
+            Ok(key) => store.system().set_vpn_key(&key),
+            Err(e) => eprintln!("the WireGuard key cannot be read: {e}"),
+        }
         let before = store.state().running;
         let undo = store.tick(now()).err().map(|e| format!("undoing the unconfirmed commit failed: {e}"));
         let follow = store.refresh(now()).err().map(|e| format!("following DHCP leases failed: {e}"));
@@ -207,6 +215,22 @@ fn follow_pair(app: &App<System>) {
             && let Some(e) = &error
         {
             eprintln!("comparing with the other firewall failed: {e}, trying again");
+        }
+        last = error;
+    }
+}
+
+/// Keeps the way to peers with a changing address.
+fn follow_vpn(app: &App<System>) {
+    let mut last = None;
+    loop {
+        std::thread::sleep(Duration::from_secs(10));
+        let Ok(c) = lock(&app.store).running() else { continue };
+        let error = system::follow_vpn_names(&c).err();
+        if error != last
+            && let Some(e) = &error
+        {
+            eprintln!("looking for WireGuard peers failed: {e}, trying again");
         }
         last = error;
     }

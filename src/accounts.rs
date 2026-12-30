@@ -5,7 +5,7 @@ use crate::{
     model::Config,
     store::now,
     syslog::{Forwarder, Severity},
-    totp,
+    totp, wireguard,
 };
 use argon2::{
     Argon2,
@@ -529,6 +529,19 @@ impl Accounts {
     pub fn set_bind_password(&mut self, password: &str) -> Result<()> {
         self.db.execute("INSERT OR REPLACE INTO secret VALUES ('ldap', ?1)", [password])?;
         self.changed()
+    }
+
+    /// The private key of all WireGuard tunnels, which a pair shares. The first
+    /// call creates it.
+    pub fn vpn_key(&mut self) -> Result<String> {
+        let q = self.db.query_row("SELECT value FROM secret WHERE name = 'wireguard'", [], |r| r.get(0));
+        if let Some(key) = q.optional()? {
+            return Ok(key);
+        }
+        let key = wireguard::new_key();
+        self.db.execute("INSERT INTO secret VALUES ('wireguard', ?1)", [&key])?;
+        self.changed()?;
+        Ok(key)
     }
 
     pub fn logout(&mut self, token: &str) {

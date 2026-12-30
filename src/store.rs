@@ -33,6 +33,9 @@ pub trait Apply {
     fn set_node(&mut self, _node: u8) -> u8 {
         1
     }
+    /// The private key of all WireGuard tunnels. Takes effect at the next
+    /// refresh.
+    fn set_vpn_key(&mut self, _key: &str) {}
     /// Takes the DHCP leases of the active firewall.
     fn import_leases(&mut self, _text: &str) -> Result<(), String> {
         Ok(())

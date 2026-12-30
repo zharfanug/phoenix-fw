@@ -37,6 +37,10 @@ pub struct Config {
     #[serde(default)]
     pub interfaces: Vec<Interface>,
     #[serde(default)]
+    pub tunnels: Vec<Tunnel>,
+    #[serde(default)]
+    pub peers: Vec<Peer>,
+    #[serde(default)]
     pub routes: Vec<Route>,
     #[serde(default)]
     pub addresses: Vec<Address>,
@@ -69,6 +73,8 @@ impl Config {
             ha: Ha::default(),
             zones: vec![],
             interfaces: vec![],
+            tunnels: vec![],
+            peers: vec![],
             routes: vec![],
             addresses: vec![],
             address_groups: vec![],
@@ -94,6 +100,15 @@ impl Config {
             }
         }
         c
+    }
+
+    /// Everything that packets can pass through.
+    pub fn ports(&self) -> impl Iterator<Item = Port<'_>> {
+        let nics =
+            self.interfaces.iter().map(|i| Port { name: i.name.clone(), zone: i.zone.as_ref(), address: i.address, allow: &i.allow });
+        let tunnels =
+            self.tunnels.iter().map(|t| Port { name: t.name.nic(), zone: Some(&t.zone), address: Some(t.address), allow: &t.allow });
+        nics.chain(tunnels)
     }
 
     /// With high availability, the link between the two firewalls.
@@ -222,6 +237,58 @@ impl Interface {
     pub fn owns(&self, ip: Ipv4Addr) -> bool {
         [self.address, self.second_address].iter().flatten().any(|a| a.addr == ip)
     }
+}
+
+/// What interfaces and tunnels have in common.
+pub struct Port<'a> {
+    pub name: Nic,
+    pub zone: Option<&'a Id>,
+    pub address: Option<Cidr>,
+    pub allow: &'a BTreeSet<LocalService>,
+}
+
+/// A WireGuard interface. All have the same key, which is not configuration.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Tunnel {
+    pub name: TunnelName,
+    pub zone: Id,
+    pub address: Cidr,
+    /// UDP port on which peers reach this firewall.
+    pub port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtu: Option<u16>,
+    #[serde(default)]
+    pub allow: BTreeSet<LocalService>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub comment: String,
+}
+
+impl Tunnel {
+    /// Fits into an IPv4 packet of 1500 bytes, also with PPPoE.
+    pub fn mtu(&self) -> u16 {
+        self.mtu.unwrap_or(1420)
+    }
+}
+
+/// The other end of a tunnel: a site or a single device.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Peer {
+    pub id: Id,
+    pub name: Name,
+    pub tunnel: TunnelName,
+    #[serde(default)]
+    pub disabled: bool,
+    pub public_key: PublicKey,
+    /// Missing: it calls us.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<HostPort>,
+    /// Addresses behind it. Nothing else is accepted from it.
+    pub networks: Vec<Cidr>,
+    /// Seconds between packets that keep the way through a NAT open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keepalive: Option<u16>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

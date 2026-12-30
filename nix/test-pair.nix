@@ -49,6 +49,7 @@ in
         eth1.ipv4.addresses = [{ address = "198.51.100.2"; prefixLength = 24; }];
       };
       networking.firewall.enable = false;
+      environment.systemPackages = [ pkgs.wireguard-tools ];
       systemd.services.echo = {
         wantedBy = [ "multi-user.target" ];
         serviceConfig.ExecStart = "${pkgs.socat}/bin/socat TCP-LISTEN:7,fork,reuseaddr EXEC:cat";
@@ -105,6 +106,12 @@ in
                 print(m.succeed("conntrack -L -p tcp --dport 7; ip -4 -br addr; journalctl -b -u phoenix-conntrackd -n 20 --no-pager"))
             raise Exception(f"the connection hangs: {what}")
         client.succeed("systemctl is-active talk")
+        # The peer finds whichever is active, with the same key.
+        client.wait_until_succeeds("ping -c1 -W1 10.8.0.2", timeout=30)
+        for m in [fw1, fw2]:
+            if m.booted:
+                # Up on the active one, and only there.
+                m.wait_until_succeeds("test $(ip -4 addr show wg0 | grep -c 10.8.0.1/24) = $(grep -c 20 /run/phoenix/ha/active)", timeout=5)
 
 
     def wait_copied(machine):
@@ -126,6 +133,8 @@ in
 
     start_all()
     server.wait_for_unit("echo.service")
+    server.succeed("umask 077; wg genkey > /tmp/key; wg pubkey < /tmp/key > /tmp/pub")
+    server_key = server.succeed("cat /tmp/pub").strip()
     password = first_login(fw1)
     first_login(fw2)
 
@@ -139,9 +148,12 @@ in
             {"name": "eth3", "mode": "static", "address": "169.254.7.1/30", "second_address": "169.254.7.2/30"},
             {"name": "eth4", "mode": "static", "address": "10.9.0.1/24", "second_address": "10.9.0.2/24", "allow": ["https"]},
         ]
+        c["zones"].append({"id": "vpn", "name": "VPN"})
+        c["tunnels"] = [{"name": "wg0", "zone": "vpn", "address": "10.8.0.1/24", "port": 51820}]
+        c["peers"] = [{"id": "server", "name": "Server", "tunnel": "wg0", "public_key": server_key, "networks": ["10.8.0.2/32"]}]
         c["routes"] = [{"destination": "203.0.113.0/24", "gateway": "198.51.100.254"}]
         c["dhcp"] = [{"interface": "eth1", "ranges": ["10.1.0.100-10.1.0.150"], "domain": "lan.example.com", "register_names": True}]
-        c["policy"] = [{"id": "all", "name": "All", "from": ["lan"], "to": ["wan"], "source": ANY, "destination": ANY, "services": ANY, "action": "allow", "log": True}]
+        c["policy"] = [{"id": "all", "name": "All", "from": ["lan"], "to": ["wan", "vpn"], "source": ANY, "destination": ANY, "services": ANY, "action": "allow", "log": True}]
         c["nat"] = [{"id": "out", "name": "Out", "from": ["lan"], "to": ["wan"], "source": ANY, "destination": ANY, "services": ANY, "snat": "interface"}]
 
     with subtest("the first one works alone"):
@@ -149,6 +161,13 @@ in
         wait_active(fw1)
         client.wait_until_succeeds("ip -4 addr show eth1 | grep -E 'inet 10.1.0.1[0-5][0-9]/'", timeout=60)
         client.succeed("ping -c1 -W2 10.1.0.1")
+        key = ask(fw1, "GET", "vpn")["public_key"]
+        server.succeed(
+            f"ip link add wg0 type wireguard && wg set wg0 private-key /tmp/key peer {key} endpoint 198.51.100.1:51820 "
+            "persistent-keepalive 2 allowed-ips 10.8.0.0/24,10.1.0.0/24 && ip addr add 10.8.0.2/24 dev wg0 && "
+            "ip link set wg0 up && ip route add 10.1.0.0/24 dev wg0"
+        )
+        client.wait_until_succeeds("ping -c1 -W1 10.8.0.2", timeout=30)
         fw1.succeed("ip route | grep '203.0.113.0/24 via 198.51.100.254 dev eth2'")
 
     with subtest("the second one joins"):
@@ -184,6 +203,7 @@ in
         assert [a["name"] for a in ask(fw2, "GET", "admins")] == ["admin", "eve"]
         fw2.wait_until_succeeds("grep 10.1.0.1 /var/lib/kea/dhcp4.leases", timeout=10)
         assert ask(fw1, "GET", "leases") == ask(fw2, "GET", "leases")
+        assert ask(fw2, "GET", "vpn")["public_key"] == key
         # Would leave two active ones.
         config, tag = api("GET", "candidate", machine=fw1)
         config["ha"] = {}

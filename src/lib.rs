@@ -22,3 +22,4 @@ pub mod system;
 pub mod tls;
 pub mod totp;
 pub mod web;
+pub mod wireguard;

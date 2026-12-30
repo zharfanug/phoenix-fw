@@ -1,6 +1,7 @@
 //! Small value types. Each can only hold a valid value, so code that receives
 //! one never has to check it again.
 
+use base64::{Engine, prelude::BASE64_STANDARD};
 use serde::{Deserialize, Serialize};
 use std::{fmt, net::Ipv4Addr, str::FromStr};
 
@@ -97,6 +98,25 @@ impl Dn {
             out
         };
         plain(self) == plain(other)
+    }
+}
+
+checked_text!(
+    /// Public key of a WireGuard peer.
+    PublicKey,
+    "WireGuard public key",
+    |s| s.len() == 44 && BASE64_STANDARD.decode(s).is_ok_and(|b| b.len() == 32)
+);
+checked_text!(
+    /// Name of a WireGuard interface. The prefix keeps it apart from adapters.
+    TunnelName,
+    "tunnel name, such as wg0",
+    |s| s.strip_prefix("wg").is_some_and(|n| chars(n, 3, "") && n.chars().all(|c| c.is_ascii_digit()))
+);
+
+impl TunnelName {
+    pub fn nic(&self) -> Nic {
+        Nic(self.0.clone())
     }
 }
 

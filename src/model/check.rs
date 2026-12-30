@@ -1,5 +1,5 @@
 use super::*;
-use crate::{access, tls};
+use crate::{access, nft::SESSION_PORT, tls};
 use std::collections::{HashMap, HashSet};
 
 impl Config {
@@ -33,6 +33,7 @@ impl Config {
         }
         self.check_interfaces(&zones, &mut p);
         self.check_ha(&mut p);
+        self.check_tunnels(&zones, &mut p);
         self.check_routes(&mut p);
         self.check_objects(&mut p);
         check_groups(&self.address_groups, &addresses, &mut p);
@@ -148,6 +149,83 @@ impl Config {
                 p.push("high availability: both firewalls have the same host name".into());
             }
             Some(_) => {}
+        }
+    }
+
+    fn check_tunnels(&self, zones: &HashSet<&Id>, p: &mut Vec<String>) {
+        let mut nets: Vec<(String, Range)> =
+            self.interfaces.iter().filter_map(|i| Some((format!("interface {}", i.name), i.address?.range()))).collect();
+        let (mut names, mut ports) = (HashSet::new(), HashSet::new());
+        for t in &self.tunnels {
+            let w = format!("tunnel {}", t.name);
+            if !names.insert(&t.name) || self.interfaces.iter().any(|i| i.name == t.name.nic()) {
+                p.push(format!("{w}: the name is used twice"));
+            }
+            if !zones.contains(&t.zone) {
+                p.push(format!("{w}: unknown zone {}", t.zone));
+            }
+            if t.port < 1024 || t.port == SESSION_PORT {
+                p.push(format!("{w}: the port must be 1024 or higher, and not {SESSION_PORT}"));
+            }
+            if !ports.insert(t.port) {
+                p.push(format!("{w}: another tunnel has port {}", t.port));
+            }
+            if !(576..=9000).contains(&t.mtu()) {
+                p.push(format!("{w}: MTU must be 576 to 9000"));
+            }
+            if t.allow.contains(&LocalService::Dhcp) {
+                p.push(format!("{w}: DHCP does not work in tunnels"));
+            }
+            let net = t.address.range();
+            if t.address.len < 31 && (t.address.addr == net.first || t.address.addr == net.last) {
+                p.push(format!("{w}: {} is the network or broadcast address", t.address));
+            }
+            for (other, _) in nets.iter().filter(|(_, n)| n.overlaps(net)) {
+                p.push(format!("{w}: network overlaps {other}"));
+            }
+            nets.push((w, net));
+        }
+
+        unique("peer", self.peers.iter().map(|x| (&x.id, &x.name)), p);
+        let mut keys = HashSet::new();
+        let mut taken: Vec<(&Name, Range)> = Vec::new();
+        for x in &self.peers {
+            let w = format!("peer \"{}\"", x.name);
+            let tunnel = self.tunnels.iter().find(|t| t.name == x.tunnel);
+            if tunnel.is_none() {
+                p.push(format!("{w}: unknown tunnel {}", x.tunnel));
+            }
+            if x.networks.is_empty() {
+                p.push(format!("{w}: has no networks"));
+            }
+            if x.disabled {
+                continue;
+            }
+            if !keys.insert((&x.tunnel, &x.public_key)) {
+                p.push(format!("{w}: another peer of {} has the same key", x.tunnel));
+            }
+            for n in &x.networks {
+                let range = n.range();
+                if *n != n.network() {
+                    p.push(format!("{w}: did you mean {}?", n.network()));
+                }
+                if n.len == 0 {
+                    p.push(format!("{w}: 0.0.0.0/0 would send everything there, also the tunnel itself"));
+                    continue;
+                }
+                if tunnel.is_some_and(|t| range.contains(t.address.addr)) {
+                    p.push(format!("{w}: {n} contains the address of this firewall"));
+                }
+                // Addresses in the network of the tunnel are what devices have.
+                let own = tunnel.map(|t| t.address.range());
+                for (other, _) in nets.iter().filter(|(_, o)| o.overlaps(range) && Some(*o) != own) {
+                    p.push(format!("{w}: {n} overlaps {other}"));
+                }
+                for (other, _) in taken.iter().filter(|(_, o)| o.overlaps(range)) {
+                    p.push(format!("{w}: {n} overlaps peer \"{other}\""));
+                }
+                taken.push((&x.name, range));
+            }
         }
     }
 
@@ -428,5 +506,45 @@ mod tests {
         let mut v = base();
         v["typo"] = json!(1);
         assert!(serde_json::from_value::<Config>(v).is_err());
+    }
+
+    #[test]
+    fn tunnels() {
+        const KEY: &str = "xTIBA5rboUvnH4htodjb6e697QjLERt1NAB4mZqp8Dg=";
+        let with = |tunnel: Value, networks: &[&str]| {
+            let mut v = base();
+            let mut t = json!({"name": "wg0", "zone": "lan", "address": "10.8.0.1/24", "port": 51820});
+            t.as_object_mut().unwrap().extend(tunnel.as_object().unwrap().clone());
+            v["tunnels"] = json!([t]);
+            let peer = |id: &str, n: &[&str]| json!({"id": id, "name": id, "tunnel": "wg0", "public_key": KEY, "networks": n});
+            v["peers"] = json!([peer("a", networks)]);
+            serde_json::from_value::<Config>(v).unwrap()
+        };
+        assert_eq!(with(json!({}), &["10.8.0.2/32", "10.2.0.0/16"]).problems(), Vec::<String>::new());
+        for (tunnel, networks, want) in [
+            (json!({"zone": "x"}), &["10.8.0.2/32"][..], "tunnel wg0: unknown zone x"),
+            (json!({"port": 53}), &["10.8.0.2/32"], "tunnel wg0: the port must be 1024 or higher, and not 3780"),
+            (json!({"address": "10.1.0.7/16"}), &["10.8.0.2/32"], "tunnel wg0: network overlaps interface eth1"),
+            (json!({"allow": ["dhcp"]}), &["10.8.0.2/32"], "tunnel wg0: DHCP does not work in tunnels"),
+            (json!({"name": "wg1"}), &["10.9.0.0/24"], "peer \"a\": unknown tunnel wg0"),
+            (json!({}), &[], "peer \"a\": has no networks"),
+            (json!({}), &["10.2.0.1/16"], "peer \"a\": did you mean 10.2.0.0/16?"),
+            (json!({}), &["10.1.0.0/25"], "peer \"a\": 10.1.0.0/25 overlaps interface eth1"),
+            (json!({}), &["10.8.0.0/24"], "peer \"a\": 10.8.0.0/24 contains the address of this firewall"),
+            (json!({}), &["0.0.0.0/0"], "peer \"a\": 0.0.0.0/0 would send everything there, also the tunnel itself"),
+        ] {
+            assert_eq!(with(tunnel, networks).problems(), [want]);
+        }
+        let mut c = with(json!({}), &["10.2.0.0/16"]);
+        let mut twin = c.peers[0].clone();
+        twin.id = "b".parse().unwrap();
+        twin.name = "b".parse().unwrap();
+        c.peers.push(twin);
+        assert_eq!(c.problems(), ["peer \"b\": another peer of wg0 has the same key", "peer \"b\": 10.2.0.0/16 overlaps peer \"a\""]);
+        c.peers[1].disabled = true;
+        assert_eq!(c.problems(), Vec::<String>::new());
+        for bad in ["eth9", "wg", "wg1234", "wgx"] {
+            assert!(bad.parse::<TunnelName>().is_err(), "{bad}");
+        }
     }
 }

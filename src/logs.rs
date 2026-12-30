@@ -241,7 +241,7 @@ impl Names {
         let zone = |id: &Id| c.zones.iter().find(|z| z.id == *id).map(|z| z.name.to_string());
         Names {
             rules: c.policy.iter().map(|r| (r.id.to_string(), r.name.to_string())).collect(),
-            zones: c.interfaces.iter().filter_map(|i| Some((i.name.to_string(), zone(i.zone.as_ref()?)?))).collect(),
+            zones: c.ports().filter_map(|i| Some((i.name.to_string(), zone(i.zone?)?))).collect(),
         }
     }
 }

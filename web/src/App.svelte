@@ -18,6 +18,7 @@
   import PolicyTest from "./pages/PolicyTest.svelte";
   import Releases from "./pages/Releases.svelte";
   import Traffic from "./pages/Traffic.svelte";
+  import Vpn from "./pages/Vpn.svelte";
   import Versions from "./pages/Versions.svelte";
 
   const all = { ...sections, ...otherPages };
@@ -99,6 +100,7 @@
       {#key page}
         {#if page === "traffic"}<Traffic />
         {:else if page === "leases"}<Leases />
+        {:else if page === "vpn"}<Vpn />
         {:else if page === "health"}<Health />
         {:else if page === "capture"}<Capture />
         {:else if page === "test"}<PolicyTest />

@@ -97,7 +97,12 @@ impl Renderer<'_> {
                     rule(o, &format!("{from} udp dport {SESSION_PORT} accept"));
                 }
             }
-            for s in &i.allow {
+        }
+        for t in &self.c.tunnels {
+            rule(o, &format!("udp dport {} accept", t.port));
+        }
+        for i in self.c.ports() {
+            for s in i.allow {
                 let m = match s {
                     LocalService::Ping => "icmp type echo-request",
                     LocalService::Https => "tcp dport 443",
@@ -113,13 +118,23 @@ impl Renderer<'_> {
 
     fn forward(&self, o: &mut String, fast: bool) {
         line(o, format_args!("chain forward {{\n\t\ttype filter hook forward priority filter; policy drop;"));
+        let tunnels: Vec<_> = self.c.tunnels.iter().map(|t| t.name.nic()).collect();
         if fast {
-            rule(o, "ct state established meta l4proto { tcp, udp } flow add @fast");
+            // The fast path does not know how to encrypt.
+            let slow: String =
+                ["iifname", "oifname"].iter().filter(|_| !tunnels.is_empty()).map(|s| format!("{s} != {} ", nics(&tunnels))).collect();
+            rule(o, &format!("{slow}ct state established meta l4proto {{ tcp, udp }} flow add @fast"));
+        }
+        for t in &self.c.tunnels {
+            // Room for the encryption, for those who ignore "packet too big".
+            for side in ["iifname", "oifname"] {
+                rule(o, &format!("{side} \"{}\" tcp flags & (syn | rst) == syn tcp option maxseg size set {}", t.name, t.mtu() - 40));
+            }
         }
         rule(o, "ct state established,related accept");
         rule(o, "ct state invalid drop");
         // Interfaces without a zone are for management, also when a rule says "any".
-        let zoned: Vec<_> = self.c.interfaces.iter().filter(|i| i.zone.is_some()).map(|i| &i.name).collect();
+        let zoned: Vec<_> = self.c.ports().filter(|i| i.zone.is_some()).map(|i| i.name).collect();
         let deny = format!("counter name default_deny log prefix \"deny:default\" group {LOG_GROUP} drop");
         for side in ["iifname", "oifname"] {
             let others = if zoned.is_empty() { String::new() } else { format!("{side} != {} ", nics(&zoned)) };
@@ -170,7 +185,7 @@ impl Renderer<'_> {
             // Masquerading ends all sessions when the address goes away. When a
             // firewall hands over, it would end them on the other one as well.
             let there = |z: &Id| x.to == Match::Any || x.to.ids().contains(z);
-            for i in self.c.interfaces.iter().filter(|i| i.zone.as_ref().is_some_and(there)) {
+            for i in self.c.ports().filter(|i| i.zone.is_some_and(there)) {
                 let to = i.address.map_or("masquerade".into(), |a| format!("snat to {}", a.addr));
                 for m in &matches {
                     rule(o, &format!("oifname \"{}\" {m}{to}", i.name));
@@ -196,8 +211,8 @@ impl Renderer<'_> {
         out
     }
 
-    fn nics_in(&self, zone: &Id) -> Vec<&Nic> {
-        self.c.interfaces.iter().filter(|i| i.zone.as_ref() == Some(zone)).map(|i| &i.name).collect()
+    fn nics_in(&self, zone: &Id) -> Vec<Nic> {
+        self.c.ports().filter(|i| i.zone == Some(zone)).map(|i| i.name).collect()
     }
 
     /// `None` when the zones have no interface: "nothing", never "everything".
@@ -265,6 +280,6 @@ pub(crate) fn join<T: ToString>(items: impl IntoIterator<Item = T>) -> String {
     items.into_iter().map(|x| x.to_string()).collect::<Vec<_>>().join(", ")
 }
 
-fn nics(names: &[&Nic]) -> String {
-    format!("{{ {} }}", join(names.iter().map(|n| format!("\"{n}\""))))
+fn nics<T: ToString>(names: &[T]) -> String {
+    format!("{{ {} }}", join(names.iter().map(|n| format!("\"{}\"", n.to_string()))))
 }

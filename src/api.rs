@@ -15,7 +15,7 @@ use crate::{
     release,
     store::{self, Apply, Store, now},
     syslog::Forwarder,
-    system, totp,
+    system, totp, wireguard,
 };
 use axum::{
     Json, Router,
@@ -258,6 +258,7 @@ pub fn router<A: Apply + Send + 'static>(app: Arc<App<A>>) -> Router {
         .route("/policy-test", get(policy_test::<A>))
         .route("/capture", get(packet_capture::<A>))
         .route("/leases", get(dhcp_leases::<A>))
+        .route("/vpn", get(vpn::<A>))
         .route("/hits", get(hits::<A>))
         .route("/admins", get(admins::<A>))
         .route("/admins/{name}", delete(delete_admin::<A>).put(set_admin::<A>))
@@ -641,6 +642,17 @@ async fn metrics<A: Apply + Send + 'static>(State(app): Ctx<A>, _: Admin) -> Rep
 
 async fn interfaces<A: Apply + Send + 'static>(State(app): Ctx<A>, _: Admin) -> Reply {
     blocking(&app, |_| ok(system::adapters().map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?)).await
+}
+
+async fn vpn<A: Apply + Send + 'static>(State(app): Ctx<A>, _: Admin) -> Reply {
+    blocking(&app, |app| {
+        let failed = |e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e);
+        let c = lock(&app.store).running()?;
+        let key = lock(&app.accounts).vpn_key()?;
+        let seen = if c.tunnels.is_empty() { HashMap::new() } else { system::vpn_peers().map_err(failed)? };
+        ok(json!({"public_key": wireguard::public_key(&key).map_err(failed)?, "peers": wireguard::status(&c, &seen, now())}))
+    })
+    .await
 }
 
 async fn traffic<A: Apply + Send + 'static>(State(app): Ctx<A>, _: Admin, filter: Result<Query<Filter>, QueryRejection>) -> Reply {
@@ -1214,6 +1226,7 @@ mod tests {
             "admins",
             "audit",
             "interfaces",
+            "vpn",
             "traffic",
             "hits",
             "health",

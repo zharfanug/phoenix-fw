@@ -44,6 +44,22 @@ cloud-init drive before the first start:
 
 The VM name becomes the host name, and the user is always `admin`.
 
+## VPN
+WireGuard connects sites and single devices. A tunnel has a zone like any interface,
+so the policy decides what may pass.
+
+1. Under Network > Tunnels add `wg0` with a zone and an address in a network of its
+   own, such as `10.8.0.1/24`.
+2. Under Network > VPN peers add the other end: its public key, and its networks. For
+   a device that is its address in the tunnel, `10.8.0.2/32`. For a site, add the
+   networks behind it; the firewall then sends them there.
+3. Add rules between the zones, and commit.
+4. On the other end enter the public key under Monitor > VPN, and the address and UDP
+   port of this firewall. One side of each pair needs an endpoint.
+
+The private key stays on the firewall. It is in the backup of neither the
+configuration nor the versions, so a new firewall has a new key. A pair shares one.
+
 ## Two firewalls
 One is active, the other takes over within about 4 seconds, with the same addresses,
 sessions, DHCP leases, configuration and administrators. You need two VMs with the

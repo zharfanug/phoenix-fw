@@ -46,6 +46,7 @@
         gateway = test ./nix/test-gateway.nix;
         admins = test ./nix/test-admins.nix;
         pair = test ./nix/test-pair.nix;
+        vpn = test ./nix/test-vpn.nix;
       };
     };
 }

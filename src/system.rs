@@ -9,15 +9,17 @@ use crate::{
     model::*,
     nft::{self, Live},
     store::{Apply, now},
+    wireguard,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fmt::Write,
-    fs, io,
+    fs,
+    io::{self, Write as _},
     net::Ipv4Addr,
-    os::unix::fs::PermissionsExt,
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     process::Command,
     time::Duration,
@@ -37,6 +39,9 @@ pub struct System {
     active: bool,
     /// The configuration in effect, as this firewall sees it.
     current: Option<Config>,
+    /// Private key of the tunnels, and whether they do not have it yet.
+    vpn_key: String,
+    new_vpn_key: bool,
     /// What the rules and the resolver know of the leases.
     members: HashMap<Id, BTreeSet<Ipv4Addr>>,
     names: BTreeMap<String, Ipv4Addr>,
@@ -53,6 +58,8 @@ impl Default for System {
             node: 1,
             active: true,
             current: None,
+            vpn_key: String::new(),
+            new_vpn_key: false,
             members: HashMap::new(),
             names: BTreeMap::new(),
             repeat_at: 0,
@@ -121,10 +128,30 @@ pub fn route(to: Ipv4Addr) -> Result<Hop, String> {
     })
 }
 
+/// What the kernel knows about the peers of all tunnels.
+pub fn vpn_peers() -> Result<HashMap<(String, String), wireguard::Seen>, String> {
+    run("wg", &["show", "all", "dump"]).map(|t| wireguard::read_dump(&t))
+}
+
+/// Finds peers again whose name has a new address.
+pub fn follow_vpn_names(c: &Config) -> Result<(), String> {
+    if c.peers.iter().all(|p| p.endpoint.is_none()) {
+        return Ok(());
+    }
+    for (tunnel, key, address) in wireguard::lost_names(c, &vpn_peers()?, now()) {
+        run("wg", &["set", &tunnel, "peer", &key, "endpoint", &address.to_string()])?;
+    }
+    Ok(())
+}
+
 /// Restarts the machine.
 pub fn restart() -> Result<(), String> {
     run("systemctl", &["reboot"]).map(drop)
 }
+
+/// Commands that phoenix-role also runs.
+const TUNNELS_UP: &str = "tunnels.up";
+const TUNNELS_DOWN: &str = "tunnels.down";
 
 const KEA: &str = "phoenix-kea";
 const CONNTRACKD: &str = "phoenix-conntrackd";
@@ -175,6 +202,47 @@ impl System {
         self.run.join("ha")
     }
 
+    /// Creates, changes and removes tunnels. Those that stay keep their
+    /// connections.
+    fn set_tunnels(&mut self, c: &Config, active: bool) -> Result<(), String> {
+        let list = run("ip", &["-j", "link", "show", "type", "wireguard"])?;
+        // It prints nothing at all when there are none.
+        let list: Vec<Value> = if list.trim().is_empty() { vec![] } else { serde_json::from_str(&list).map_err(|e| format!("ip: {e}"))? };
+        let present: HashSet<&str> = list.iter().filter_map(|l| l["ifname"].as_str()).filter(|n| n.parse::<TunnelName>().is_ok()).collect();
+        let wanted: HashSet<String> = c.tunnels.iter().map(|t| t.name.to_string()).collect();
+        for name in present.iter().filter(|n| !wanted.contains(**n)) {
+            run("ip", &["link", "delete", name])?;
+        }
+        let mut changed = false;
+        for t in &c.tunnels {
+            let name = t.name.to_string();
+            if !present.contains(name.as_str()) {
+                run("ip", &["link", "add", &name, "type", "wireguard"])?;
+                changed = true;
+            }
+            let path = self.run.join(format!("{name}.key"));
+            let write = || {
+                let _ = fs::remove_file(&path);
+                let mut f = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path)?;
+                f.write_all(wireguard::settings(c, t, &self.vpn_key).as_bytes())
+            };
+            write().map_err(|e| format!("{}: {e}", path.display()))?;
+            let result = run("wg", &["syncconf", &name, &path.to_string_lossy()]);
+            let _ = fs::remove_file(&path);
+            result?;
+        }
+        self.new_vpn_key = false;
+        for (name, text) in [(TUNNELS_UP, wireguard::up(c)), (TUNNELS_DOWN, wireguard::down(c))] {
+            changed |= put(&self.run.join(name), &text).map_err(|e| format!("{name}: {e}"))?;
+        }
+        if changed { self.switch_tunnels(active) } else { Ok(()) }
+    }
+
+    fn switch_tunnels(&self, active: bool) -> Result<(), String> {
+        let file = self.run.join(if active { TUNNELS_UP } else { TUNNELS_DOWN });
+        run("ip", &["-batch", &file.to_string_lossy()]).map(drop)
+    }
+
     /// What keepalived last decided.
     fn is_active(&self, c: &Config) -> bool {
         c.ha.link.is_none() || ha::is_set(&self.ha(), ha::ACTIVE)
@@ -187,6 +255,8 @@ impl System {
         if active != self.active {
             let kea = active && !c.dhcp.is_empty();
             run("systemctl", &[if kea { "start" } else { "stop" }, KEA])?;
+            // phoenix-role did it as well, unless it was too early.
+            self.switch_tunnels(active)?;
             self.active = active;
         }
         Ok(())
@@ -380,6 +450,7 @@ impl Apply for System {
             await_address(&a.to_string());
         }
         self.active = self.is_active(c);
+        self.set_tunnels(c, self.active)?;
         let paths = [self.unbound(), self.chrony(), self.kea(), self.conntrackd(), self.keepalived()];
         for (path, (unit, wanted)) in paths.into_iter().zip(services(c, self.active)) {
             let changed = files.get(&path).map_or(Ok(false), |f| put(&path, f)).map_err(io)?;
@@ -403,6 +474,13 @@ impl Apply for System {
 
     fn refresh(&mut self, now: u64) -> Result<(), String> {
         self.follow_role()?;
+        if self.new_vpn_key
+            && let Some(c) = self.current.take()
+        {
+            let result = self.set_tunnels(&c, self.active);
+            self.current = Some(c);
+            result.map_err(|e| format!("changing the WireGuard key failed: {e}"))?;
+        }
         self.follow_leases(now)
     }
 
@@ -412,6 +490,13 @@ impl Apply for System {
 
     fn set_node(&mut self, node: u8) -> u8 {
         std::mem::replace(&mut self.node, node)
+    }
+
+    fn set_vpn_key(&mut self, key: &str) {
+        if key != self.vpn_key {
+            self.vpn_key = key.into();
+            self.new_vpn_key = true;
+        }
     }
 
     fn import_leases(&mut self, text: &str) -> Result<(), String> {

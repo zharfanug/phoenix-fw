@@ -137,7 +137,7 @@ pub fn answer(
 
 impl Lookup<'_> {
     fn zone_of(&self, nic: &str) -> Option<&Id> {
-        self.c.interfaces.iter().find(|i| i.name.to_string() == nic)?.zone.as_ref()
+        self.c.ports().find(|i| i.name.to_string() == nic)?.zone
     }
 
     fn side(&self, nic: &str) -> Side {
@@ -174,7 +174,7 @@ impl Lookup<'_> {
     }
 
     fn reaches_firewall(&self, nic: &str, port: Option<u16>) -> bool {
-        let Some(i) = self.c.interfaces.iter().find(|i| i.name.to_string() == nic) else { return false };
+        let Some(i) = self.c.ports().find(|i| i.name.to_string() == nic) else { return false };
         i.allow.iter().any(|s| match s {
             LocalService::Ping => self.q.protocol == Protocol::Icmp,
             LocalService::Https => (self.q.protocol, port) == (Protocol::Tcp, Some(443)),

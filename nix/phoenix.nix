@@ -35,16 +35,20 @@ let
     };
   };
   conntrackd = "${pkgs.conntrack-tools}/bin/conntrackd -C /run/phoenix/conntrackd.conf";
+  # Missing before the first commit with this release.
+  tunnels = "${pkgs.iproute2}/bin/ip -force -batch";
   # keepalived calls it with: INSTANCE, name, new state, priority.
   role = pkgs.writeShellScript "phoenix-role" ''
     exec 9> /run/phoenix/ha/lock
     ${pkgs.util-linux}/bin/flock 9
     if [ "$3" = MASTER ]; then
       echo 20 > /run/phoenix/ha/active
+      ${tunnels} /run/phoenix/tunnels.up
       # Take the sessions of the other firewall over, then send ours to it.
       for step in -c -f -R -B; do ${conntrackd} $step; done
     else
       echo 0 > /run/phoenix/ha/active
+      ${tunnels} /run/phoenix/tunnels.down
       # Forget old sessions soon, and ask for those of the active firewall.
       for step in -t -n; do ${conntrackd} $step; done
     fi
@@ -85,7 +89,7 @@ in
     services.timesyncd.enable = false;
     systemd.network.wait-online.enable = false;
 
-    boot.kernelModules = [ "nf_conntrack" "nf_flow_table" "nfnetlink_log" "nf_conntrack_netlink" ];
+    boot.kernelModules = [ "wireguard" "nf_conntrack" "nf_flow_table" "nfnetlink_log" "nf_conntrack_netlink" ];
     boot.kernel.sysctl = {
       "net.ipv4.ip_forward" = true;
       "net.ipv4.conf.all.rp_filter" = 1;
@@ -161,7 +165,7 @@ in
         wantedBy = [ "multi-user.target" ];
         requires = [ "phoenix-closed.service" ];
         after = [ "phoenix-closed.service" "systemd-networkd.service" "systemd-tmpfiles-setup.service" "vmware.service" ];
-        path = with pkgs; [ conntrack-tools iproute2 kea keepalived nettools nftables nix open-vm-tools-headless shadow systemd tcpdump unbound util-linux zstd ];
+        path = with pkgs; [ conntrack-tools iproute2 kea keepalived nettools nftables nix open-vm-tools-headless shadow systemd tcpdump unbound util-linux wireguard-tools zstd ];
         environment = {
           PHOENIX_ROLE = "${role}";
           PHOENIX_WEB = "${cfg.web}";
@@ -253,7 +257,7 @@ in
       };
     };
 
-    environment.systemPackages = [ cfg.package ] ++ (with pkgs; [ conntrack-tools dnsutils nftables tcpdump ]);
+    environment.systemPackages = [ cfg.package ] ++ (with pkgs; [ conntrack-tools dnsutils nftables tcpdump wireguard-tools ]);
     documentation.enable = false;
     system.stateVersion = "26.11";
   };
