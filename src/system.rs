@@ -5,6 +5,7 @@
 
 use crate::{
     leases,
+    lookup::Hop,
     model::*,
     nft::{self, Live},
     store::{Apply, now},
@@ -98,6 +99,19 @@ pub fn hits() -> Result<HashMap<String, u64>, String> {
         serde_json::from_str(&run("nft", &["-j", "list", "counters", "table", "ip", "phoenix"])?).map_err(|e| format!("nft: {e}"))?;
     let counters = v["nftables"].as_array().into_iter().flatten().map(|x| &x["counter"]);
     Ok(counters.filter_map(|c| Some((c["name"].as_str()?.into(), c["packets"].as_u64()?))).collect())
+}
+
+/// Asks the kernel for the way to an address.
+pub fn route(to: Ipv4Addr) -> Result<Hop, String> {
+    let v: Value =
+        serde_json::from_str(&run("ip", &["-j", "route", "get", &to.to_string()]).map_err(|_| format!("there is no route to {to}"))?)
+            .map_err(|e| format!("ip: {e}"))?;
+    let r = &v[0];
+    Ok(Hop {
+        interface: r["dev"].as_str().ok_or_else(|| format!("there is no route to {to}"))?.into(),
+        local: r["type"] == "local",
+        own: r["prefsrc"].as_str().and_then(|a| a.parse().ok()),
+    })
 }
 
 impl System {

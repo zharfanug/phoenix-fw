@@ -21,7 +21,7 @@
         head = f"-H 'If-Match: {tag}'" if tag else ""
         out = firewall.succeed(
             f"curl -sSk --fail-with-body -b /tmp/jar -c /tmp/jar -D /tmp/head -X {method} {head} "
-            f"-H 'Content-Type: application/json' -d @/tmp/body https://127.0.0.1/api/v1/{path}"
+            f"-H 'Content-Type: application/json' -d @/tmp/body 'https://127.0.0.1/api/v1/{path}'"
         )
         tag = firewall.succeed("sed -n 's/^etag: //Ip' /tmp/head | tr -d '\\r'").strip()
         return json.loads(out), tag

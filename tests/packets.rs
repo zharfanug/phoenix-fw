@@ -8,12 +8,15 @@
 
 use phoenixd::{
     logs::{self, Filter, Names},
-    model::Config,
+    lookup::{self, Question},
+    model::{Action, Config, Protocol},
     nft::{self, Live},
     system,
 };
 use serde_json::{Value, json};
 use std::{
+    cell::RefCell,
+    collections::HashMap,
     io::Write,
     process::{Child, Command, Stdio},
     thread::sleep,
@@ -70,6 +73,27 @@ impl Net {
     }
 }
 
+thread_local! {
+    /// The configuration in effect, to compare with the policy test.
+    static LOADED: RefCell<Option<Config>> = const { RefCell::new(None) };
+}
+
+/// The policy test must say what the packets just showed.
+fn compare(ns: &str, addr: &str, port: u16, got: &str) {
+    let Some(c) = LOADED.with_borrow(|c| c.clone()) else { return };
+    let ip = HOSTS.iter().find(|h| h.0 == ns).unwrap().2;
+    let source = format!("{ip}.2").parse().unwrap();
+    let set = run("nft list set ip phoenix dyn_vm");
+    let members = set.contains("10.1.0.2").then(|| "10.1.0.2".parse().unwrap()).into_iter().collect();
+    let q = Question { source, destination: addr.parse().unwrap(), protocol: Protocol::Tcp, port: Some(port) };
+    let a = lookup::answer(&c, &HashMap::from([("vm".parse().unwrap(), members)]), q, system::route).unwrap();
+    assert_eq!(a.action == Action::Allow, !got.is_empty(), "{ns} to {addr}:{port}: got {got:?}, predicted {a:?}");
+    if let Some((_, seen)) = got.split_once(' ') {
+        let seen_by_host = a.source_nat.map_or(Some(source), |n| n.address).unwrap();
+        assert_eq!(seen, seen_by_host.to_string(), "{ns} to {addr}:{port}: {got:?}");
+    }
+}
+
 /// Connects and returns the name of the answering host and the source address
 /// it saw, or nothing if the connection failed.
 fn get(ns: &str, addr: &str, port: u16) -> String {
@@ -80,7 +104,9 @@ fn get(ns: &str, addr: &str, port: u16) -> String {
         .stderr(Stdio::null())
         .output()
         .unwrap();
-    String::from_utf8(out.stdout).unwrap().trim().into()
+    let got: String = String::from_utf8(out.stdout).unwrap().trim().into();
+    compare(ns, addr, port, &got);
+    got
 }
 
 fn ping(ns: &str, addr: &str) -> bool {
@@ -95,6 +121,7 @@ fn load(v: &Value, live: &Live) {
     p.stdin.take().unwrap().write_all(rules.as_bytes()).unwrap();
     assert!(p.wait().unwrap().success(), "nft rejected:\n{rules}");
     run("conntrack -F 2>/dev/null");
+    LOADED.set(Some(c));
 }
 
 fn base() -> Value {
@@ -211,6 +238,20 @@ fn packets() {
     c["policy"][0]["from"] = json!(["void"]);
     load(&c, &none);
     assert_eq!(get("client", server, 80), "", "empty zone");
+
+    // An interface without a zone forwards nothing, even if a rule says "any".
+    let mut c = base();
+    c["policy"] = json!([{"id": "all", "name": "all", "from": ["any"], "to": ["any"], "source": ["any"], "destination": ["any"], "services": ["any"], "action": "allow"}]);
+    load(&c, &none);
+    assert_eq!(get("client", server, 80), "server 198.51.100.1", "any zone");
+    assert_eq!(get("client", "10.2.0.2", 80), "web 10.1.0.2", "any zone");
+    c["interfaces"][0].as_object_mut().unwrap().remove("zone");
+    load(&c, &none);
+    assert_eq!(get("client", server, 80), "", "from management");
+    c["interfaces"][0]["zone"] = json!("lan");
+    c["interfaces"][1].as_object_mut().unwrap().remove("zone");
+    load(&c, &none);
+    assert_eq!(get("client", "10.2.0.2", 80), "", "to management");
 
     // A missing adapter must not stop the other rules.
     let mut c = base();

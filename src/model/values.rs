@@ -268,6 +268,12 @@ impl fmt::Display for Ports {
 }
 string_type!(Ports);
 
+impl Ports {
+    pub fn contains(&self, port: u16) -> bool {
+        self.0.iter().any(|(a, b)| (*a..=*b).contains(&port))
+    }
+}
+
 /// Joins overlapping and adjacent address ranges. nftables rejects overlaps.
 pub fn merge_ranges(ranges: impl IntoIterator<Item = Range>) -> Vec<Range> {
     let pairs = ranges.into_iter().map(|r| (r.first, r.last)).collect();

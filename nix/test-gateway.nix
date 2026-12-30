@@ -97,6 +97,26 @@
         ended = logged("action=allow&port=80")[0]
         assert ended["nat_source"] == "198.51.100.1" and ended["received"] > 0 and not ended["open"], ended
 
+    with subtest("policy test and packet capture"):
+        address = client.succeed("ip -4 -o addr show eth1").split("inet ")[1].split("/")[0]
+        question = f"policy-test?source={address}&destination=198.51.100.2&protocol=tcp&port="
+        answer = api("GET", question + "80")[0]
+        assert answer["action"] == "allow" and answer["reason"] == {"rule": "Web"}, answer
+        assert answer["source_nat"]["address"] == "198.51.100.1" and answer["to"]["zone"] == "WAN", answer
+        assert api("GET", question + "81")[0]["reason"] == "default"
+
+        capture = "curl -sSkN --fail-with-body -b /tmp/jar https://127.0.0.1/api/v1/capture"
+        firewall.succeed(f"({capture}'?interface=eth2&port=80&seconds=4' > /tmp/a.pcap) >/dev/null 2>&1 &")
+        firewall.wait_until_succeeds("test -s /tmp/a.pcap", timeout=10)
+        client.succeed(fetch(80))
+        client.fail(fetch(81))
+        firewall.wait_until_fails("pgrep tcpdump", timeout=10)
+        packets = firewall.succeed("tcpdump -nr /tmp/a.pcap 2>/dev/null")
+        assert "198.51.100.1" in packets and "198.51.100.2.80" in packets and ".81" not in packets, packets
+        # It ends when the administrator goes away.
+        firewall.succeed(f"timeout 2 {capture}'?interface=eth2&seconds=600' >/dev/null || true")
+        firewall.wait_until_fails("pgrep tcpdump", timeout=5)
+
     with subtest("rules and names follow DHCP clients"):
         mac = client.succeed("cat /sys/class/net/eth1/address").strip()
 

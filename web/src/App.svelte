@@ -6,12 +6,14 @@
   import Codes from "./pages/Codes.svelte";
   import Directory from "./pages/Directory.svelte";
   import Audit from "./pages/Audit.svelte";
+  import Capture from "./pages/Capture.svelte";
   import Commit from "./pages/Commit.svelte";
   import Form from "./pages/Form.svelte";
   import Leases from "./pages/Leases.svelte";
   import List from "./pages/List.svelte";
   import Login from "./pages/Login.svelte";
   import Password from "./pages/Password.svelte";
+  import PolicyTest from "./pages/PolicyTest.svelte";
   import Traffic from "./pages/Traffic.svelte";
   import Versions from "./pages/Versions.svelte";
 
@@ -87,6 +89,8 @@
       {#key page}
         {#if page === "traffic"}<Traffic />
         {:else if page === "leases"}<Leases />
+        {:else if page === "capture"}<Capture />
+        {:else if page === "test"}<PolicyTest />
         {:else if page === "versions"}<Versions />
         {:else if page === "admins"}<Admins />
         {:else if page === "audit"}<Audit />

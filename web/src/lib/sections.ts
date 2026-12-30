@@ -210,6 +210,8 @@ export const tabs = ["Monitor", "Policies", "Objects", "Network", "Device"];
 export const otherPages: Record<string, { tab: string; title: string; superuser?: boolean }> = {
   traffic: { tab: "Monitor", title: "Traffic" },
   leases: { tab: "Monitor", title: "DHCP leases" },
+  capture: { tab: "Monitor", title: "Packet capture", superuser: true },
+  test: { tab: "Policies", title: "Policy test" },
   versions: { tab: "Device", title: "Versions" },
   admins: { tab: "Device", title: "Administrators", superuser: true },
   audit: { tab: "Device", title: "Audit log", superuser: true },

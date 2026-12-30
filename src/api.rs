@@ -3,10 +3,12 @@
 use crate::{
     access::{self, Rights},
     accounts::{self, Account, Accounts, User},
+    capture,
     diff::diff,
     directory, leases,
     logs::{self, Filter},
-    model::Config,
+    lookup::{self, Question},
+    model::{Config, Protocol},
     store::{self, Apply, Store, now},
     system, totp,
 };
@@ -25,7 +27,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
-    net::SocketAddr,
+    net::{Ipv4Addr, SocketAddr},
     path::PathBuf,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
@@ -98,6 +100,13 @@ impl From<JsonRejection> for ApiError {
         let text = e.body_text();
         let text = text.strip_prefix("Failed to deserialize the JSON body into the target type: ").unwrap_or(&text);
         Self::new(e.status(), text.rsplit_once(" at line ").map_or(text, |(t, _)| t))
+    }
+}
+
+impl From<QueryRejection> for ApiError {
+    fn from(e: QueryRejection) -> Self {
+        let text = e.body_text();
+        Self::new(e.status(), text.strip_prefix("Failed to deserialize query string: ").unwrap_or(&text))
     }
 }
 
@@ -210,6 +219,8 @@ pub fn router<A: Apply + Send + 'static>(app: Arc<App<A>>) -> Router {
         .route("/versions/{n}", get(version::<A>))
         .route("/versions/{n}/load", post(load::<A>))
         .route("/traffic", get(traffic::<A>))
+        .route("/policy-test", get(policy_test::<A>))
+        .route("/capture", get(packet_capture::<A>))
         .route("/leases", get(dhcp_leases::<A>))
         .route("/hits", get(hits::<A>))
         .route("/admins", get(admins::<A>))
@@ -438,8 +449,70 @@ async fn interfaces<A: Apply + Send + 'static>(State(app): Ctx<A>, _: Admin) -> 
 }
 
 async fn traffic<A: Apply + Send + 'static>(State(app): Ctx<A>, _: Admin, filter: Result<Query<Filter>, QueryRejection>) -> Reply {
-    let Query(f) = filter.map_err(|e| ApiError::new(e.status(), e.body_text()))?;
+    let Query(f) = filter?;
     blocking(&app, move |app| ok(logs::search(&app.logs, &f).map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?)).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PolicyTest {
+    source: Ipv4Addr,
+    destination: Ipv4Addr,
+    protocol: Protocol,
+    port: Option<u16>,
+    /// Use the rules of the candidate. The routes are always the current ones.
+    #[serde(default)]
+    candidate: bool,
+}
+
+async fn policy_test<A: Apply + Send + 'static>(State(app): Ctx<A>, _: Admin, q: Result<Query<PolicyTest>, QueryRejection>) -> Reply {
+    let Query(t) = q?;
+    blocking(&app, move |app| {
+        let store = lock(&app.store);
+        let config = if t.candidate { store.candidate()? } else { store.running()? };
+        drop(store);
+        let leases = leases::read(leases::DIR.as_ref(), now()).unwrap_or_default();
+        let question = Question { source: t.source, destination: t.destination, protocol: t.protocol, port: t.port };
+        let answer = lookup::answer(&config, &leases::members(&config, &leases), question, system::route);
+        ok(answer.map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?)
+    })
+    .await
+}
+
+/// Packets can hold passwords, so this is not for every role.
+async fn packet_capture<A: Apply + Send + 'static>(
+    State(app): Ctx<A>,
+    admin: Admin,
+    ConnectInfo(client): ConnectInfo<SocketAddr>,
+    q: Result<Query<capture::Request>, QueryRejection>,
+) -> Reply {
+    admin.superuser()?;
+    let Query(r) = q?;
+    let bad = |text: &str| ApiError::new(StatusCode::BAD_REQUEST, text);
+    if !(1..=capture::MAX_SECONDS).contains(&r.seconds) {
+        return Err(bad("seconds must be 1 to 600"));
+    }
+    let wanted = r.clone();
+    blocking(&app, move |app| {
+        let all = system::adapters().map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        if !all.iter().any(|a| a.name == wanted.interface) {
+            return Err(bad("there is no such interface"));
+        }
+        let text = |v: Option<String>| v.unwrap_or_else(|| "any".into());
+        let detail = format!(
+            "{} host {} port {} for {} s",
+            wanted.interface,
+            text(wanted.host.map(|h| h.to_string())),
+            text(wanted.port.map(|p| p.to_string())),
+            wanted.seconds
+        );
+        admin.audit(app, "packet capture", &detail)
+    })
+    .await?;
+    let body = capture::start(&r, client).map_err(|e| ApiError::new(StatusCode::CONFLICT, e))?;
+    let name = HeaderValue::from_static("attachment; filename=\"capture.pcap\"");
+    let kind = HeaderValue::from_static("application/vnd.tcpdump.pcap");
+    Ok(([(header::CONTENT_TYPE, kind), (header::CONTENT_DISPOSITION, name)], body).into_response())
 }
 
 async fn dhcp_leases<A: Apply + Send + 'static>(State(app): Ctx<A>, _: Admin) -> Reply {
@@ -770,6 +843,8 @@ mod tests {
             "traffic",
             "hits",
             "leases",
+            "policy-test",
+            "capture",
         ] {
             nobody.expect(401, "GET", p, Value::Null).await;
         }
@@ -819,6 +894,15 @@ mod tests {
         pol.expect(403, "POST", "versions/1/load", json!({})).await;
         root.expect(200, "POST", "versions/1/load", json!({})).await;
         root.expect(404, "GET", "versions/9", Value::Null).await;
+
+        for q in ["", "source=10.0.0.1&destination=x&protocol=tcp", "source=10.0.0.1&destination=10.0.0.2&protocol=gre"] {
+            let e = view.expect(400, "GET", &format!("policy-test?{q}"), Value::Null).await;
+            assert!(!e.to_string().contains("deserialize"), "{e}");
+        }
+        view.expect(403, "GET", "capture?interface=eth0", Value::Null).await;
+        for q in ["interface=eth0&seconds=0", "interface=-r&seconds=1", "interface=eth0&host=a%20or%20b"] {
+            root.expect(400, "GET", &format!("capture?{q}"), Value::Null).await;
+        }
 
         // Tokens have the rights of their role and no password.
         view.expect(403, "PUT", "tokens/ci", json!({"role": "readonly"})).await;

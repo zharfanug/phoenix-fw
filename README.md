@@ -10,7 +10,7 @@ Status: early development, not ready for production.
 - Rules that follow a DHCP client by its MAC, DNS names for DHCP clients
 - Edit a candidate, compare, commit. A commit can undo itself unless confirmed
 - Every version is kept and can be loaded, downloaded and restored
-- Traffic log with search, session count per rule
+- Traffic log with search, session count per rule, policy test, packet capture
 - Administrators from LDAP (FreeIPA, Active Directory) by group, login codes (TOTP)
 - Web interface and REST API, administrators with roles, API tokens, audit log
 

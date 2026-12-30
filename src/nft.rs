@@ -105,6 +105,13 @@ impl Renderer<'_> {
         }
         rule(o, "ct state established,related accept");
         rule(o, "ct state invalid drop");
+        // Interfaces without a zone are for management, also when a rule says "any".
+        let zoned: Vec<_> = self.c.interfaces.iter().filter(|i| i.zone.is_some()).map(|i| &i.name).collect();
+        let deny = format!("counter name default_deny log prefix \"deny:default\" group {LOG_GROUP} drop");
+        for side in ["iifname", "oifname"] {
+            let others = if zoned.is_empty() { String::new() } else { format!("{side} != {} ", nics(&zoned)) };
+            rule(o, &format!("{others}{deny}"));
+        }
         for x in self.c.policy.iter().filter(|x| !x.disabled) {
             let (word, verdict) = match x.action {
                 Action::Allow => ("allow", "accept"),
@@ -122,7 +129,7 @@ impl Renderer<'_> {
                 rule(o, &format!("iifname {0} oifname {0} accept", nics(&own)));
             }
         }
-        rule(o, &format!("counter name default_deny log prefix \"deny:default\" group {LOG_GROUP} drop"));
+        rule(o, &deny);
         line(o, format_args!("}}"));
     }
 
@@ -212,7 +219,7 @@ impl Renderer<'_> {
 }
 
 /// Replaces groups, also nested ones, with everything they contain.
-fn expand(ids: &[Id], groups: &[Group]) -> HashSet<Id> {
+pub(crate) fn expand(ids: &[Id], groups: &[Group]) -> HashSet<Id> {
     let mut out = HashSet::new();
     let mut todo: Vec<&Id> = ids.iter().collect();
     while let Some(id) = todo.pop() {

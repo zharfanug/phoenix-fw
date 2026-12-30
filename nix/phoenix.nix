@@ -137,7 +137,7 @@ in
         wantedBy = [ "multi-user.target" ];
         requires = [ "phoenix-closed.service" ];
         after = [ "phoenix-closed.service" "systemd-networkd.service" "systemd-tmpfiles-setup.service" "vmware.service" ];
-        path = with pkgs; [ conntrack-tools iproute2 kea nettools nftables open-vm-tools-headless shadow systemd unbound util-linux ];
+        path = with pkgs; [ conntrack-tools iproute2 kea nettools nftables open-vm-tools-headless shadow systemd tcpdump unbound util-linux ];
         environment = {
           PHOENIX_WEB = "${cfg.web}";
           KEA_LOCKFILE_DIR = "/run/phoenix";
