@@ -144,10 +144,13 @@
         address = client.succeed("dig +short +time=2 client.lan.example.com @10.1.0.1").strip()
         assert client.succeed(f"dig +short -x {address} @10.1.0.1").strip() == "client.lan.example.com."
         assert api("GET", "leases")[0][0]["mac"] == mac
+        firewall.succeed(f"conntrack -L -p tcp -s {address} | grep {address}")
         # Without DHCP the client keeps using the address, but the lease ends.
         client.succeed("networkctl reconfigure eth1; sleep 3; systemctl stop systemd-networkd.socket systemd-networkd.service")
         client.succeed(f"ip addr replace {address}/24 dev eth1; ip route replace default via 10.1.0.1")
         firewall.wait_until_fails(f"nft list set ip phoenix dyn_pc | grep {address}", timeout=150)
+        # Its old sessions are gone too, and would otherwise linger for 2 minutes.
+        firewall.wait_until_succeeds(f"test -z \"$(conntrack -L -p tcp -s {address} 2>/dev/null)\"", timeout=5)
         client.fail(fetch(80))
         assert client.succeed("dig +short +time=2 client.lan.example.com @10.1.0.1").strip() == ""
         client.succeed("systemctl start systemd-networkd")
