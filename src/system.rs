@@ -4,16 +4,18 @@
 //! running version, so a stale file can never win.
 
 use crate::{
+    leases,
     model::*,
     nft::{self, Live},
-    store::Apply,
+    store::{Apply, now},
 };
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fmt::Write,
     fs, io,
+    net::Ipv4Addr,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::Command,
@@ -26,11 +28,27 @@ pub struct System {
     run: PathBuf,
     /// Files of systemd-networkd.
     network: PathBuf,
+    leases: PathBuf,
+    /// The configuration in effect.
+    current: Option<Config>,
+    /// What the rules and the resolver know of the leases.
+    members: HashMap<Id, BTreeSet<Ipv4Addr>>,
+    names: BTreeMap<String, Ipv4Addr>,
+    /// When to set everything again, in case a service lost it.
+    repeat_at: u64,
 }
 
 impl Default for System {
     fn default() -> Self {
-        System { run: "/run/phoenix".into(), network: "/run/systemd/network".into() }
+        System {
+            run: "/run/phoenix".into(),
+            network: "/run/systemd/network".into(),
+            leases: leases::DIR.into(),
+            current: None,
+            members: HashMap::new(),
+            names: BTreeMap::new(),
+            repeat_at: 0,
+        }
     }
 }
 
@@ -115,6 +133,56 @@ impl System {
         out
     }
 
+    /// Follows the DHCP leases without a commit.
+    fn follow_leases(&mut self, now: u64) -> Result<(), String> {
+        let Some(c) = &self.current else { return Ok(()) };
+        let leases = leases::read(&self.leases, now).map_err(|e| format!("DHCP leases: {e}"))?;
+        let members = leases::members(c, &leases);
+        let names = leases::names(c, &leases, &self.names);
+        let repeat = now >= self.repeat_at;
+
+        if !members.is_empty() && (repeat || members != self.members) {
+            let mut cmd = String::new();
+            for (id, m) in &members {
+                let set = nft::dynamic_set(id);
+                cmd += &format!("flush set ip phoenix {set}\n");
+                if !m.is_empty() {
+                    cmd += &format!("add element ip phoenix {set} {{ {} }}\n", nft::join(m));
+                }
+            }
+            // One transaction, so a set is never empty in between.
+            run("nft", &[&cmd])?;
+            for (id, old) in &self.members {
+                for ip in old.iter().filter(|ip| members.get(id).is_none_or(|new| !new.contains(ip))) {
+                    // The next owner must not inherit sessions. This fails when
+                    // there are none.
+                    for side in ["-s", "-d"] {
+                        let _ = run("conntrack", &["-D", side, &ip.to_string()]);
+                    }
+                }
+            }
+        }
+        self.members = members;
+
+        if repeat || names != self.names {
+            let conf = self.unbound().to_string_lossy().into_owned();
+            let control = |args: &[&str]| run("unbound-control", &[&["-c", &conf], args].concat());
+            for (name, ip) in self.names.iter().filter(|(n, ip)| names.get(*n) != Some(ip)) {
+                control(&["local_data_remove", &format!("{name}.")])?;
+                control(&["local_data_remove", &reverse(*ip)])?;
+            }
+            for (name, ip) in names.iter().filter(|(n, ip)| repeat || self.names.get(*n) != Some(ip)) {
+                control(&["local_data", &format!("{name}. 60 IN A {ip}")])?;
+                control(&["local_data", &format!("{} 60 IN PTR {name}.", reverse(*ip))])?;
+            }
+            self.names = names;
+        }
+        if repeat {
+            self.repeat_at = now + 60;
+        }
+        Ok(())
+    }
+
     /// Removes files of interfaces that are no longer configured.
     fn remove_old_networks(&self, keep: &BTreeMap<PathBuf, String>) -> io::Result<bool> {
         let mut removed = false;
@@ -128,6 +196,11 @@ impl System {
         }
         Ok(removed)
     }
+}
+
+fn reverse(ip: Ipv4Addr) -> String {
+    let [a, b, c, d] = ip.octets();
+    format!("{d}.{c}.{b}.{a}.in-addr.arpa.")
 }
 
 /// Writes a file that every service can read, whatever our own umask is. None
@@ -168,7 +241,8 @@ impl Apply for System {
     /// The rules go first, so nothing new is ever reachable without them.
     fn apply(&mut self, c: &Config) -> Result<(), String> {
         let io = |e: io::Error| format!("write service files: {e}");
-        let live = Live { missing: Self::missing(c)?, hits: hits().unwrap_or_default(), ..Live::default() };
+        let leases = leases::read(&self.leases, now()).unwrap_or_default();
+        let live = Live { missing: Self::missing(c)?, members: leases::members(c, &leases), hits: hits().unwrap_or_default() };
         let files = self.files(c, &live);
         fs::create_dir_all(&self.network).map_err(io)?;
 
@@ -197,7 +271,13 @@ impl Apply for System {
             };
             run("systemctl", &[verb, unit])?;
         }
+        self.current = Some(c.clone());
+        self.repeat_at = 0;
         Ok(())
+    }
+
+    fn refresh(&mut self, now: u64) -> Result<(), String> {
+        self.follow_leases(now)
     }
 }
 
@@ -367,7 +447,7 @@ mod tests {
     #[ignore = "needs root, run tests/run.sh"]
     fn services_accept_files() {
         let d = tempfile::tempdir().unwrap();
-        let mut s = System { run: d.path().into(), network: d.path().into() };
+        let mut s = System { run: d.path().into(), network: d.path().into(), ..System::default() };
         let e = s.check(&full()).unwrap_err();
         assert_eq!(e, "this machine has no interface tst0, tst1");
         for i in ["tst0", "tst1"] {

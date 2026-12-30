@@ -78,12 +78,21 @@ async fn serve() -> Res {
     }
     let timer = app.clone();
     std::thread::spawn(move || {
+        let mut last = None;
         loop {
             std::thread::sleep(Duration::from_secs(1));
             let mut store = timer.store.lock().unwrap_or_else(|e| e.into_inner());
             if let Err(e) = store.tick(now()) {
                 eprintln!("undoing the unconfirmed commit failed, trying again: {e}");
             }
+            // Say it once, not every second.
+            let error = store.refresh(now()).err().map(|e| e.to_string());
+            if error != last
+                && let Some(e) = &error
+            {
+                eprintln!("following DHCP leases failed, trying again: {e}");
+            }
+            last = error;
         }
     });
 

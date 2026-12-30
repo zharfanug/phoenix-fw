@@ -145,6 +145,9 @@ impl Config {
     fn check_dhcp(&self, p: &mut Vec<String>) {
         let mut seen = HashSet::new();
         for d in &self.dhcp {
+            if d.register_names && d.domain.is_none() {
+                p.push(format!("DHCP on {}: registering names needs a domain", d.interface));
+            }
             let w = format!("DHCP on {}", d.interface);
             if !seen.insert(&d.interface) {
                 p.push(format!("{w}: listed twice"));
@@ -302,6 +305,7 @@ mod tests {
             ("/dhcp/0/ranges", json!(["10.1.0.1-10.1.0.9"]), "firewall address"),
             ("/dhcp/0/ranges", json!([]), "nothing to hand out"),
             ("/dhcp/0/interface", json!("eth9"), "fixed address"),
+            ("/dhcp/0", json!({"interface": "eth1", "ranges": ["10.1.0.100-10.1.0.200"], "register_names": true}), "needs a domain"),
         ];
         for (path, value, want) in cases {
             let mut v = base();

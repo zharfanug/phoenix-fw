@@ -6,6 +6,7 @@
   import Audit from "./pages/Audit.svelte";
   import Commit from "./pages/Commit.svelte";
   import Form from "./pages/Form.svelte";
+  import Leases from "./pages/Leases.svelte";
   import List from "./pages/List.svelte";
   import Login from "./pages/Login.svelte";
   import Password from "./pages/Password.svelte";
@@ -81,6 +82,7 @@
       {#if error}<p class="error" role="alert">{error}</p>{/if}
       {#key page}
         {#if page === "traffic"}<Traffic />
+        {:else if page === "leases"}<Leases />
         {:else if page === "versions"}<Versions />
         {:else if page === "admins"}<Admins />
         {:else if page === "audit"}<Audit />

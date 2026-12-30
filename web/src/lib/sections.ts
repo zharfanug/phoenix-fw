@@ -136,13 +136,14 @@ export const sections: Record<string, Section> = {
     tab: "Network",
     title: "DHCP",
     area: "network",
-    fresh: { lease_seconds: 3600 },
+    fresh: { lease_seconds: 3600, register_names: true },
     fields: [
       { key: "interface", label: "Interface", type: "pick", options: () => items("interfaces").filter((i) => i.address).map((i) => [i.name, i.name]) },
       { key: "ranges", label: "Ranges", type: "lines", hint: "One per line: 10.0.0.100-10.0.0.200" },
       { key: "gateway", label: "Gateway", type: "text", hint: "Empty: this firewall.", detail: true },
       { key: "dns", label: "DNS servers", type: "lines", hint: "One per line. Empty: this firewall.", detail: true },
       { key: "domain", label: "Domain", type: "text" },
+      { key: "register_names", label: "Names in DNS", type: "flag", hint: "Clients become reachable as name.domain. Needs a domain." },
       { key: "lease_seconds", label: "Lease (seconds)", type: "number" },
       { key: "reservations", label: "Reservations", type: "rows", columns: ["mac", "ip", "hostname"], hint: "One per line: MAC address hostname" },
     ],
@@ -180,6 +181,7 @@ export const tabs = ["Monitor", "Policies", "Objects", "Network", "Device"];
 /** Pages that are not part of the candidate. */
 export const otherPages: Record<string, { tab: string; title: string; superuser?: boolean }> = {
   traffic: { tab: "Monitor", title: "Traffic" },
+  leases: { tab: "Monitor", title: "DHCP leases" },
   versions: { tab: "Device", title: "Versions" },
   admins: { tab: "Device", title: "Administrators", superuser: true },
   audit: { tab: "Device", title: "Audit log", superuser: true },

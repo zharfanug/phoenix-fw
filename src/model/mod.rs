@@ -349,6 +349,9 @@ pub struct DhcpServer {
     pub dns: Vec<Ipv4Addr>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub domain: Option<Domain>,
+    /// Clients get a DNS name in `domain`.
+    #[serde(default)]
+    pub register_names: bool,
     #[serde(default = "default_lease")]
     pub lease_seconds: u32,
     #[serde(default)]

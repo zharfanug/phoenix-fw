@@ -130,14 +130,38 @@
         ended = logged("action=allow&port=80")[0]
         assert ended["nat_source"] == "198.51.100.1" and ended["received"] > 0 and not ended["open"], ended
 
+    with subtest("rules and names follow DHCP clients"):
+        mac = client.succeed("cat /sys/class/net/eth1/address").strip()
+
+        def follow(c):
+            c["addresses"] = [{"id": "pc", "name": "PC", "type": "mac", "value": mac}]
+            c["policy"][0]["source"] = ["pc"]
+            c["dhcp"][0].update({"register_names": True, "lease_seconds": 120})
+
+        commit(follow)
+        client.succeed(fetch(80))
+        client.wait_until_succeeds("dig +short +time=2 client.lan.example.com @10.1.0.1 | grep 10.1.0.1", timeout=30)
+        address = client.succeed("dig +short +time=2 client.lan.example.com @10.1.0.1").strip()
+        assert client.succeed(f"dig +short -x {address} @10.1.0.1").strip() == "client.lan.example.com."
+        assert api("GET", "leases")[0][0]["mac"] == mac
+        # Without DHCP the client keeps using the address, but the lease ends.
+        client.succeed("networkctl reconfigure eth1; sleep 3; systemctl stop systemd-networkd.socket systemd-networkd.service")
+        client.succeed(f"ip addr replace {address}/24 dev eth1; ip route replace default via 10.1.0.1")
+        firewall.wait_until_fails(f"nft list set ip phoenix dyn_pc | grep {address}", timeout=150)
+        client.fail(fetch(80))
+        assert client.succeed("dig +short +time=2 client.lan.example.com @10.1.0.1").strip() == ""
+        client.succeed("systemctl start systemd-networkd")
+        client.wait_until_succeeds(fetch(80), timeout=30)
+
     with subtest("unconfirmed commit is undone"):
         def lock_out(c):
             c["policy"][0]["action"] = "deny"
 
-        assert commit(lock_out, undo=10) == 3
+        before = api("GET", "status")[0]["running"]
+        assert commit(lock_out, undo=10) == before + 1
         client.fail(fetch(80))
         client.wait_until_succeeds(fetch(80), timeout=40)
-        assert api("GET", "status")[0]["running"] == 2
+        assert api("GET", "status")[0]["running"] == before
 
     with subtest("reboot"):
         firewall.shutdown()

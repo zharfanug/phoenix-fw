@@ -4,6 +4,7 @@ use crate::{
     access::{self, Rights},
     accounts::{self, Account, Accounts},
     diff::diff,
+    leases,
     logs::{self, Filter},
     model::Config,
     store::{self, Apply, Store, now},
@@ -201,6 +202,7 @@ pub fn router<A: Apply + Send + 'static>(app: Arc<App<A>>) -> Router {
         .route("/versions/{n}", get(version::<A>))
         .route("/versions/{n}/load", post(load::<A>))
         .route("/traffic", get(traffic::<A>))
+        .route("/leases", get(dhcp_leases::<A>))
         .route("/hits", get(hits::<A>))
         .route("/admins", get(admins::<A>))
         .route("/admins/{name}", delete(delete_admin::<A>).put(set_admin::<A>))
@@ -274,6 +276,11 @@ async fn interfaces<A: Apply + Send + 'static>(State(app): Ctx<A>, _: Admin) -> 
 async fn traffic<A: Apply + Send + 'static>(State(app): Ctx<A>, _: Admin, filter: Result<Query<Filter>, QueryRejection>) -> Reply {
     let Query(f) = filter.map_err(|e| ApiError::new(e.status(), e.body_text()))?;
     blocking(&app, move |app| ok(logs::search(&app.logs, &f).map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?)).await
+}
+
+async fn dhcp_leases<A: Apply + Send + 'static>(State(app): Ctx<A>, _: Admin) -> Reply {
+    blocking(&app, |_| ok(leases::read(leases::DIR.as_ref(), now()).map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?))
+        .await
 }
 
 /// Sessions per rule since boot, by rule id.
@@ -582,9 +589,20 @@ mod tests {
         let app = router(Arc::new(App { store: store.into(), accounts: a.into(), logs: dir.path().join("none.db") }));
 
         let nobody = Client { app: app.clone(), cookie: format!("{COOKIE}=guess") };
-        for p in
-            ["me", "status", "candidate", "candidate/diff", "versions", "versions/1", "admins", "audit", "interfaces", "traffic", "hits"]
-        {
+        for p in [
+            "me",
+            "status",
+            "candidate",
+            "candidate/diff",
+            "versions",
+            "versions/1",
+            "admins",
+            "audit",
+            "interfaces",
+            "traffic",
+            "hits",
+            "leases",
+        ] {
             nobody.expect(401, "GET", p, Value::Null).await;
         }
         let root = Client::login(&app, "root").await;

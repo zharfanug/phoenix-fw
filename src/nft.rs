@@ -232,7 +232,7 @@ fn rule(o: &mut String, s: &str) {
     line(o, format_args!("\t{s}"));
 }
 
-fn join<T: ToString>(items: impl IntoIterator<Item = T>) -> String {
+pub(crate) fn join<T: ToString>(items: impl IntoIterator<Item = T>) -> String {
     items.into_iter().map(|x| x.to_string()).collect::<Vec<_>>().join(", ")
 }
 

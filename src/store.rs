@@ -20,6 +20,10 @@ pub trait Apply {
     /// May leave a partial change behind on failure. The store then applies the
     /// previous version.
     fn apply(&mut self, c: &Config) -> Result<(), String>;
+    /// Follows changes that are not configuration. Called every second.
+    fn refresh(&mut self, _now: u64) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -121,6 +125,10 @@ impl<A: Apply> Store<A> {
         }
         let v = self.version(self.state.running)?;
         self.system.apply(&v.config).map_err(Error::Apply)
+    }
+
+    pub fn refresh(&mut self, now: u64) -> Result<()> {
+        self.system.refresh(now).map_err(Error::Apply)
     }
 
     /// Undoes a commit whose time has run out. Call this regularly.

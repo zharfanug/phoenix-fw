@@ -7,6 +7,7 @@ Status: early development, not ready for production.
 ## What works
 - Zones, address and service objects, security rules, NAT, static routes
 - DHCP and DNS servers, time synchronisation
+- Rules that follow a DHCP client by its MAC, DNS names for DHCP clients
 - Edit a candidate, compare, commit. A commit can undo itself unless confirmed
 - Every version is kept and can be loaded, downloaded and restored
 - Traffic log with search, session count per rule
