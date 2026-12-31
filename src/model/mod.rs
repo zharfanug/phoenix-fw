@@ -68,6 +68,8 @@ pub struct Config {
     #[serde(default)]
     pub protection: Protection,
     #[serde(default)]
+    pub detection: Detection,
+    #[serde(default)]
     pub nat: Vec<NatRule>,
     #[serde(default)]
     pub proxy: Proxy,
@@ -109,6 +111,7 @@ impl Config {
             app_id: AppId::default(),
             policy: vec![],
             protection: Protection::default(),
+            detection: Detection::default(),
             nat: vec![],
             proxy: Proxy::default(),
             certificates: vec![],
@@ -416,6 +419,23 @@ impl Default for Protection {
             open_sessions: None,
         }
     }
+}
+
+/// Attacks in the traffic, by known patterns.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Detection {
+    /// Where to look. Empty: nowhere.
+    pub zones: Vec<Id>,
+    /// Also rules that only inform, or are often wrong.
+    pub all_rules: bool,
+    /// Block the outside address of a serious one.
+    pub block: bool,
+    /// Numbers of rules.
+    pub ignore: Vec<Id>,
+    /// Another tar.gz file with rules.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<ListUrl>,
 }
 
 /// Certificate of a site: from a public authority, on demand.

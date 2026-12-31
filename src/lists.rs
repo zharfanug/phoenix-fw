@@ -12,6 +12,7 @@ use std::{
     collections::HashMap,
     fs,
     io::{self, Read},
+    os::unix::fs::PermissionsExt,
     path::Path,
     process::{Command, Stdio},
     sync::atomic::{AtomicU64, Ordering::Relaxed},
@@ -19,7 +20,7 @@ use std::{
 
 pub const DIR: &str = "/var/lib/phoenix/lists";
 const AGAIN: u64 = 3600;
-const RETRY: u64 = 300;
+pub const RETRY: u64 = 300;
 /// A list that is older does not protect any more.
 const OLD: u64 = 86400;
 const MAX_BYTES: u64 = 16 << 20;
@@ -35,9 +36,10 @@ pub fn changes() -> u64 {
 /// What happened when a list was last asked for.
 #[derive(Clone, Debug, Default)]
 pub struct Attempt {
-    url: String,
-    next: u64,
-    error: Option<String>,
+    /// What was asked for.
+    pub url: String,
+    pub next: u64,
+    pub error: Option<String>,
 }
 
 pub type Attempts = HashMap<Id, Attempt>;
@@ -117,22 +119,22 @@ fn parse(text: &str) -> Result<Vec<Range>, String> {
     }
 }
 
-fn download(url: &str) -> Result<String, String> {
+pub fn download(url: &str, max: u64) -> Result<Vec<u8>, String> {
     // Not as root, since anyone can be at the other end.
     let mut child = Command::new("runuser")
         .args(["-u", "nobody", "--", "curl", "-q", "-sSfL", "--globoff", "--proto", "=http,https", "--max-redirs", "3"])
-        .args(["--connect-timeout", "10", "--max-time", "60", "--user-agent", "phoenix-fw", "--url", url])
+        .args(["--connect-timeout", "10", "--max-time", "120", "--user-agent", "phoenix-fw", "--url", url])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("curl: {e}"))?;
     let mut body = Vec::new();
-    let read = child.stdout.take().map(|o| o.take(MAX_BYTES + 1).read_to_end(&mut body));
-    if body.len() as u64 > MAX_BYTES {
+    let read = child.stdout.take().map(|o| o.take(max + 1).read_to_end(&mut body));
+    if body.len() as u64 > max {
         let _ = child.kill();
         let _ = child.wait();
-        return Err("it is larger than 16 MB".into());
+        return Err(format!("it is larger than {} MB", max >> 20));
     }
     let out = child.wait_with_output().map_err(|e| format!("curl: {e}"))?;
     if !out.status.success() {
@@ -142,14 +144,20 @@ fn download(url: &str) -> Result<String, String> {
     if let Some(Err(e)) = read {
         return Err(e.to_string());
     }
-    Ok(String::from_utf8_lossy(&body).into_owned())
+    Ok(body)
+}
+
+/// Replaces a file in one step. Services may read it if they can enter its directory.
+pub fn write(path: &Path, text: &str) -> io::Result<()> {
+    path.parent().map_or(Ok(()), fs::create_dir_all)?;
+    let new = path.with_extension("new");
+    fs::write(&new, text)?;
+    fs::set_permissions(&new, fs::Permissions::from_mode(0o644))?;
+    fs::rename(new, path)
 }
 
 fn save(dir: &Path, id: &Id, text: &str) -> io::Result<()> {
-    fs::create_dir_all(dir)?;
-    let new = dir.join(format!(".{id}"));
-    fs::write(&new, text)?;
-    fs::rename(new, dir.join(id.to_string()))?;
+    write(&dir.join(id.to_string()), text)?;
     CHANGES.fetch_add(1, Relaxed);
     Ok(())
 }
@@ -172,7 +180,7 @@ pub fn due(c: &Config, dir: &Path, attempts: &mut Attempts, now: u64) -> Option<
 /// Fetches one list. A failure leaves the old content.
 pub fn fetch(dir: &Path, id: &Id, url: &str) -> Attempt {
     let get = || {
-        let all = parse(&download(url)?)?;
+        let all = parse(&String::from_utf8_lossy(&download(url, MAX_BYTES)?))?;
         let lines: Vec<_> = all.iter().map(ToString::to_string).collect();
         save(dir, id, &format!("# {} {url}\n{}\n", now(), lines.join("\n"))).map_err(|e| e.to_string())
     };

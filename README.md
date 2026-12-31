@@ -19,6 +19,7 @@ Status: early development, not ready for production.
 - Web sites published through a reverse proxy, with automatic certificates (ACME)
 - Protection for sites: attackers are blocked, a web application firewall (CrowdSec),
   limits for each source address
+- Detection of known attacks in the traffic of chosen zones (Suricata)
 - VPN between sites and for devices (WireGuard), with a portal where people add their
   own devices. OSPF, also through tunnels
 - Signed upgrades. A release that does not start is replaced by the old one
@@ -146,6 +147,24 @@ that use known weaknesses, and requests over 10 MB. While it does not run, the s
 answers 503.
 
 The rules are part of each release, and the firewall sends nothing to CrowdSec.
+
+## Detection
+Policies > Detection compares the traffic of chosen zones with rules for known attacks.
+Monitor > Threats shows what was found, and syslog gets it too. It is off until a zone
+is chosen.
+
+- It sees a copy of the packets, so a fault in it does not stop traffic. It shares the
+  processor with the firewall, at low priority, and under high load it misses packets.
+- "Block" puts the outside address of a serious TCP alert on the list of blocked
+  addresses. The first packets have passed by then. Outside is what is neither a private
+  network nor an interface network without a gateway. If the internet interface gets its
+  address by DHCP, choose inside zones: attacks on that address are shown, not blocked.
+- The rules are Emerging Threats Open, fetched every day from their web site. Another
+  source can be set. By default only serious rules with high confidence are used, which
+  needs about 300 MB of memory; all rules need about 600 MB.
+- It reads the first 1 MB of each direction of a session. Encrypted content is not seen,
+  only names and addresses. Tunnels are not looked at.
+- In a pair only the active firewall looks, and each keeps its own log.
 
 ## Address lists
 An address of the type "List from the web" holds what a web address publishes: one

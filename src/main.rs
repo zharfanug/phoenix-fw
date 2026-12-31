@@ -11,7 +11,7 @@ use phoenixd::{
     first_boot::{Password, Settings},
     guard,
     health::{self, Alerts, Reading},
-    lists,
+    ids, lists,
     logs::{self, Names},
     mail::Mailer,
     model::Config,
@@ -114,6 +114,7 @@ async fn serve() -> Res {
         syslog,
         mailer: Mailer::default(),
         lists: Mutex::default(),
+        rules: Mutex::default(),
         alerts: Alerts::default().into(),
         pair: Mutex::default(),
     });
@@ -123,6 +124,11 @@ async fn serve() -> Res {
     let log = logs::collect(&app.logs(), app.syslog.clone(), new_names).inspect_err(|e| eprintln!("the traffic log is off: {e}")).ok();
     if let Err(e) = requests::collect(&app.requests(), app.syslog.clone(), new_config(&app)) {
         eprintln!("the request log is off: {e}");
+    }
+    let accounts = app.clone();
+    let block = move |b: &guard::Block| ids::block(&accounts.accounts, b);
+    if let Err(e) = ids::collect(&app.threats(), app.syslog.clone(), new_config(&app), block) {
+        eprintln!("the log of threats is off: {e}");
     }
     let classes = lock(&app.store).system().classes();
     std::thread::spawn(move || {
@@ -334,7 +340,7 @@ fn follow_attackers(app: &App<System>) {
     }
 }
 
-/// Fetches address lists from the web.
+/// Fetches address lists and detection rules from the web.
 fn follow_lists(app: &App<System>) {
     let dir = Path::new(lists::DIR);
     loop {
@@ -349,6 +355,11 @@ fn follow_lists(app: &App<System>) {
             c
         };
         lists::clean(&c, dir);
+        let due = ids::is_due(&c, &lock(&app.rules), now());
+        if due {
+            let result = ids::fetch(&c);
+            *lock(&app.rules) = result;
+        }
         let due = lists::due(&c, dir, &mut lock(&app.lists), now());
         if let Some((id, url)) = due {
             let result = lists::fetch(dir, &id, &url);
@@ -383,6 +394,7 @@ fn look(app: &App<System>, c: &Config, active: bool, error: Option<&str>) {
     // Without the details, which may change each time.
     troubles.extend(error.and_then(|e| Some(e.split_once(':')?.0.to_string())));
     if active {
+        troubles.extend(ids::trouble(c, &lock(&app.rules), now()));
         troubles.extend(lists::troubles(c, lists::DIR.as_ref(), &lock(&app.lists), now()));
     }
     if app.mailer.error().is_some() {

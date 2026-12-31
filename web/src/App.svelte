@@ -12,6 +12,7 @@
   import Commit from "./pages/Commit.svelte";
   import Form from "./pages/Form.svelte";
   import Lists from "./pages/Lists.svelte";
+  import Threats from "./pages/Threats.svelte";
   import Mail from "./pages/Mail.svelte";
   import Health from "./pages/Health.svelte";
   import Keys from "./pages/Keys.svelte";
@@ -109,6 +110,7 @@
         {#if page === "traffic"}<Traffic />
         {:else if page === "requests"}<Requests />
         {:else if page === "blocked"}<Blocked />
+        {:else if page === "threats"}<Threats />
         {:else if page === "lists"}<Lists />
         {:else if page === "leases"}<Leases />
         {:else if page === "vpn"}<Vpn />
@@ -121,7 +123,7 @@
         {:else if page === "releases"}<Releases />
         {:else if page === "admins"}<Admins />
         {:else if page === "audit"}<Audit />
-        {:else if page === "dns" || page === "app_id" || page === "protection" || page === "proxy" || page === "portal" || page === "device" || page === "syslog"}<Form {page} />
+        {:else if page === "dns" || page === "app_id" || page === "protection" || page === "detection" || page === "proxy" || page === "portal" || page === "device" || page === "syslog"}<Form {page} />
         {:else if page === "certificates"}<List {page} /><Keys />
         {:else if page === "ha"}<Form {page} /><Pair />
         {:else if page === "ospf"}<Form {page} />{#if session.me.rights.superuser}<OspfPassword />{/if}

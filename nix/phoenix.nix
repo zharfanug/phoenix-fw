@@ -126,7 +126,7 @@ in
       "net.netfilter.nf_conntrack_tcp_loose" = false;
     };
 
-    users.groups = { kea = { }; unbound = { }; chrony = { }; frr = { }; frrvty = { }; traefik = { }; crowdsec = { }; };
+    users.groups = { kea = { }; unbound = { }; chrony = { }; frr = { }; frrvty = { }; traefik = { }; crowdsec = { }; suricata = { }; };
     users.users = {
       kea = { isSystemUser = true; group = "kea"; };
       unbound = { isSystemUser = true; group = "unbound"; };
@@ -134,6 +134,7 @@ in
       traefik = { isSystemUser = true; group = "traefik"; };
       # It reads the log of Traefik.
       crowdsec = { isSystemUser = true; group = "crowdsec"; extraGroups = [ "traefik" ]; };
+      suricata = { isSystemUser = true; group = "suricata"; };
       frr = { isSystemUser = true; group = "frr"; extraGroups = [ "frrvty" ]; };
       # phoenixd sets the password at first boot.
       admin = { isNormalUser = true; extraGroups = [ "wheel" ]; };
@@ -162,6 +163,8 @@ in
       "d /var/log/phoenix-traefik 0750 traefik traefik -"
       "f /var/log/phoenix-traefik/access.log 0640 traefik traefik -"
       "d /var/lib/phoenix-crowdsec 0700 crowdsec crowdsec -"
+      "d /var/lib/phoenix-suricata 0755 root root -"
+      "d /var/log/phoenix-suricata 0750 suricata suricata -"
       "d /var/lib/chrony 0750 chrony chrony -"
       "d /run/phoenix-unbound 0750 unbound unbound -"
       "d /var/lib/unbound 0750 unbound unbound -"
@@ -191,11 +194,12 @@ in
         wantedBy = [ "multi-user.target" ];
         requires = [ "phoenix-closed.service" ];
         after = [ "phoenix-closed.service" "systemd-networkd.service" "systemd-tmpfiles-setup.service" "vmware.service" ];
-        path = with pkgs; [ conntrack-tools crowdsec curl frr iproute2 kea keepalived nettools nftables nix open-vm-tools-headless shadow systemd tcpdump unbound util-linux wireguard-tools zstd ];
+        path = with pkgs; [ conntrack-tools crowdsec curl frr gnutar gzip iproute2 kea keepalived nettools nftables nix open-vm-tools-headless shadow systemd tcpdump unbound util-linux wireguard-tools zstd ];
         environment = {
           PHOENIX_ROLE = "${role}";
           PHOENIX_WEB = "${cfg.web}";
           PHOENIX_CROWDSEC_RULES = "${crowdsecRules}";
+          PHOENIX_SURICATA = "${pkgs.suricata}/etc/suricata";
           PHOENIX_UPGRADE_KEYS = "${cfg.upgradeKeys}";
           KEA_LOCKFILE_DIR = "/run/phoenix";
           KEA_PIDFILE_DIR = "/run/phoenix";
@@ -312,6 +316,24 @@ in
             run machines add phoenix --auto --force -f /var/lib/phoenix-crowdsec/credentials.yaml
             run bouncers add phoenixd -k "$(cat /run/phoenix/crowdsec/key)" > /dev/null
           '';
+        };
+      };
+
+      phoenix-suricata = lib.recursiveUpdate (service {
+        description = "Finds attacks in the traffic";
+        command = "${pkgs.suricata}/bin/suricata -c /run/phoenix/suricata.yaml --af-packet";
+        user = "suricata";
+        capabilities = [ "CAP_NET_ADMIN" "CAP_NET_RAW" ];
+        writable = [ "/var/log/phoenix-suricata" ];
+      }) {
+        environment.TZ = "UTC";
+        serviceConfig = {
+          Restart = "always";
+          # Compiled patterns.
+          MemoryDenyWriteExecute = false;
+          # Traffic goes first, and when memory is short, this one ends.
+          Nice = 10;
+          OOMScoreAdjust = 800;
         };
       };
 

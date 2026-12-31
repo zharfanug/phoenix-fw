@@ -59,6 +59,15 @@ impl Config {
         self.check_objects(&mut p);
         self.check_sites(&addresses, &mut p);
         self.check_protection(&zones, &addresses, &mut p);
+        known("detection", [(&Match::Only(self.detection.zones.clone()), &zones)], &mut p);
+        for z in self.zones.iter().filter(|z| self.detection.zones.contains(&z.id)) {
+            if !self.interfaces.iter().any(|i| i.zone.as_ref() == Some(&z.id)) {
+                p.push(format!("detection: zone \"{}\" has no interface, and tunnels are not looked at", z.name));
+            }
+        }
+        for n in self.detection.ignore.iter().filter(|n| n.to_string().parse::<u32>().is_err()) {
+            p.push(format!("detection: {n} is not the number of a rule"));
+        }
         check_groups(&self.address_groups, &addresses, &mut p);
         check_groups(&self.service_groups, &services, &mut p);
 

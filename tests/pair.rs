@@ -70,6 +70,7 @@ impl Firewall {
             syslog: Arc::default(),
             mailer: Default::default(),
             lists: Default::default(),
+            rules: Default::default(),
             alerts: Mutex::default(),
             pair: Mutex::default(),
         });

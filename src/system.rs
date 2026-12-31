@@ -7,7 +7,7 @@ use crate::{
     accounts::random_text,
     apps::Classes,
     devices::with_devices,
-    guard, ha, leases, lists,
+    guard, ha, ids, leases, lists,
     lookup::Hop,
     model::*,
     nft::{self, Live},
@@ -58,6 +58,8 @@ pub struct System {
     blocked: BTreeSet<Range>,
     /// Which change of the lists from the web the ruleset has.
     lists_seen: u64,
+    /// Which rules Suricata has.
+    rules_seen: u64,
     /// Everyone on the list, also those whom the configuration spares.
     wanted: BTreeSet<Range>,
     /// How often sites asked for missing certificates, and when to ask again.
@@ -82,6 +84,7 @@ impl Default for System {
             repeat_at: 0,
             blocked: BTreeSet::new(),
             lists_seen: 0,
+            rules_seen: ids::changes(),
             wanted: BTreeSet::new(),
             acme_attempt: 0,
             acme_at: 0,
@@ -224,7 +227,7 @@ const TRAEFIK: &str = "phoenix-traefik";
 const CROWDSEC: &str = "phoenix-crowdsec";
 
 /// Which services run besides ours, and whether this configuration needs them.
-fn services(c: &Config, active: bool) -> [(&'static str, bool); 9] {
+fn services(c: &Config, active: bool) -> [(&'static str, bool); 10] {
     let ha = c.ha.link.is_some();
     let ospf = active && !c.ospf_interfaces.is_empty();
     [
@@ -237,6 +240,7 @@ fn services(c: &Config, active: bool) -> [(&'static str, bool); 9] {
         (OSPFD, ospf),
         (TRAEFIK, active && proxy::is_on(c)),
         (CROWDSEC, active && guard::is_on(c)),
+        (ids::SERVICE, active && ids::is_on(c)),
     ]
 }
 
@@ -367,6 +371,42 @@ impl System {
         run("systemctl", &["--no-block", verb, CROWDSEC]).map(drop)
     }
 
+    /// Runs Suricata if there is a zone to look at.
+    fn set_detection(&self, c: &Config, active: bool) -> Result<(), String> {
+        if !ids::is_on(c) {
+            return run("systemctl", &["stop", ids::SERVICE]).map(drop);
+        }
+        let failed = |e: io::Error| format!("write settings of Suricata: {e}");
+        // Without a file it does not start. Fetching the rules may take a while.
+        if !Path::new(ids::RULES).exists() {
+            lists::write(ids::RULES.as_ref(), "").map_err(failed)?;
+        }
+        let share = std::env::var("PHOENIX_SURICATA").map_err(|_| "PHOENIX_SURICATA must name the files of Suricata")?;
+        let there = |n: &Nic| Path::new("/sys/class/net").join(n.to_string()).exists();
+        let mut changed = false;
+        for (name, text) in ids::files(c, &share, there) {
+            changed |= put(&self.run.join(name), &text).map_err(failed)?;
+        }
+        let verb = match (active, changed) {
+            (false, _) => "stop",
+            (true, true) => "restart",
+            (true, false) => "start",
+        };
+        // It takes some seconds. Traffic does not wait for it.
+        run("systemctl", &["--no-block", verb, ids::SERVICE]).map(drop)
+    }
+
+    /// Uses rules that were fetched again.
+    fn follow_rules(&mut self) -> Result<(), String> {
+        if ids::changes() != self.rules_seen {
+            self.rules_seen = ids::changes();
+            if self.active && self.current.as_ref().is_some_and(ids::is_on) {
+                run("systemctl", &["--no-block", "restart", ids::SERVICE])?;
+            }
+        }
+        Ok(())
+    }
+
     /// Takes over lists from the web that were fetched again.
     fn follow_lists(&mut self) -> Result<(), String> {
         let (Some(c), new) = (&self.current, lists::changes()) else { return Ok(()) };
@@ -430,7 +470,9 @@ impl System {
         let Some(c) = &self.current else { return Ok(()) };
         let active = self.is_active(c);
         if active != self.active {
-            for (unit, wanted) in services(c, active).into_iter().filter(|(u, _)| [KEA, ZEBRA, OSPFD, TRAEFIK, CROWDSEC].contains(u)) {
+            for (unit, wanted) in
+                services(c, active).into_iter().filter(|(u, _)| [KEA, ZEBRA, OSPFD, TRAEFIK, CROWDSEC, ids::SERVICE].contains(u))
+            {
                 run("systemctl", &[if wanted { "start" } else { "stop" }, unit])?;
             }
             // phoenix-role did it as well, unless it was too early.
@@ -683,6 +725,7 @@ impl Apply for System {
         self.set_ospf(c, self.active)?;
         self.set_sites(c, self.active)?;
         self.set_guard(c, self.active)?;
+        self.set_detection(c, self.active)?;
         self.acme_at = now() + 120;
         self.new_secrets = false;
         self.current = Some(c.clone());
@@ -711,7 +754,7 @@ impl Apply for System {
                 self.set_sites(c, true)?;
             }
         }
-        let blocked = self.follow_blocked().and(self.follow_lists());
+        let blocked = self.follow_blocked().and(self.follow_lists()).and(self.follow_rules());
         self.follow_leases(now).and(blocked)
     }
 

@@ -116,6 +116,8 @@ pub enum Source {
     Scan,
     /// Failed logins to the firewall.
     Login,
+    /// Attacks in the traffic.
+    Threat,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

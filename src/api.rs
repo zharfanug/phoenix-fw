@@ -8,8 +8,8 @@ use crate::{
     diff::diff,
     directory, guard, ha,
     health::{self, Alerts, Reading},
-    leases,
-    lists::{self, Attempts},
+    ids, leases,
+    lists::{self, Attempt, Attempts},
     logs::{self, Filter},
     lookup::{self, Question},
     mail::{self, Mailer},
@@ -63,6 +63,8 @@ pub struct App<A> {
     pub syslog: Arc<Forwarder>,
     pub mailer: Mailer,
     pub lists: Mutex<Attempts>,
+    /// The last try to fetch rules for the detection of attacks.
+    pub rules: Mutex<Attempt>,
     pub alerts: Mutex<Alerts>,
     pub pair: Mutex<Pair>,
 }
@@ -76,6 +78,11 @@ impl<A> App<A> {
     /// Requests to web sites.
     pub fn requests(&self) -> PathBuf {
         self.data.join("requests.db")
+    }
+
+    /// Attacks in the traffic.
+    pub fn threats(&self) -> PathBuf {
+        self.data.join("threats.db")
     }
 }
 
@@ -296,6 +303,9 @@ pub fn router<A: Apply + Send + 'static>(app: Arc<App<A>>) -> Router {
         .route("/versions/{n}/load", post(load::<A>))
         .route("/traffic", get(traffic::<A>))
         .route("/requests", get(requests::<A>))
+        .route("/threats", get(threats::<A>))
+        .route("/detection", get(detection::<A>))
+        .route("/detection/fetch", post(fetch_rules::<A>))
         .route("/apps", get(catalog::<A>))
         .route("/policy-test", get(policy_test::<A>))
         .route("/capture", get(packet_capture::<A>))
@@ -719,6 +729,34 @@ struct TestLdap {
 #[serde(deny_unknown_fields)]
 struct Key {
     key: String,
+}
+
+async fn threats<A: Apply + Send + 'static>(State(app): Ctx<A>, _: Admin, f: Result<Query<ids::Filter>, QueryRejection>) -> Reply {
+    let Query(f) = f?;
+    blocking(&app, move |app| ok(ids::search(&app.threats(), &f).map_err(refused)?)).await
+}
+
+async fn detection<A: Apply + Send + 'static>(State(app): Ctx<A>, _: Admin) -> Reply {
+    blocking(&app, |app| {
+        let c = lock(&app.store).running()?;
+        ok(ids::status(&c, &lock(&app.rules)))
+    })
+    .await
+}
+
+async fn fetch_rules<A: Apply + Send + 'static>(State(app): Ctx<A>, admin: Admin) -> Reply {
+    admin.policy()?;
+    blocking(&app, move |app| {
+        let c = lock(&app.store).running()?;
+        if !ids::is_on(&c) {
+            return Err(ApiError::new(StatusCode::CONFLICT, "detection is off, see Policies > Detection"));
+        }
+        admin.audit(app, "fetch detection rules", "")?;
+        let result = ids::fetch(&c);
+        *lock(&app.rules) = result;
+        ok(json!({}))
+    })
+    .await
 }
 
 async fn address_lists<A: Apply + Send + 'static>(State(app): Ctx<A>, _: Admin) -> Reply {
@@ -1495,6 +1533,7 @@ mod tests {
             syslog: Arc::default(),
             mailer: Mailer::default(),
             lists: Mutex::default(),
+            rules: Mutex::default(),
             alerts: Mutex::default(),
             pair: Mutex::default(),
         }));
@@ -1532,6 +1571,7 @@ mod tests {
             syslog: Arc::default(),
             mailer: Mailer::default(),
             lists: Mutex::default(),
+            rules: Mutex::default(),
             alerts: Mutex::default(),
             pair: Mutex::default(),
         });
@@ -1606,6 +1646,7 @@ mod tests {
             syslog: Arc::default(),
             mailer: Mailer::default(),
             lists: Mutex::default(),
+            rules: Mutex::default(),
             alerts: Mutex::default(),
             pair: Mutex::default(),
         });
@@ -1674,6 +1715,7 @@ mod tests {
             syslog: Arc::default(),
             mailer: Mailer::default(),
             lists: Mutex::default(),
+            rules: Mutex::default(),
             alerts: Mutex::default(),
             pair: Mutex::default(),
         }));

@@ -154,6 +154,18 @@ export const sections: Record<string, Section> = {
       { key: "open_sessions", label: "Open sessions", type: "number", hint: "At the same time. Empty: no limit." },
     ],
   },
+  detection: {
+    tab: "Policies",
+    title: "Detection",
+    area: "policy",
+    fields: [
+      { key: "zones", label: "Look at", type: "many", options: zones, hint: "Compares the traffic of these zones with rules for known attacks. It sees a copy, so it cannot break traffic, but it needs 300 MB of memory and shares the processor. Inside zones show which computer is meant. Nothing chosen: off." },
+      { key: "all_rules", label: "All rules", type: "flag", hint: "Also those that only inform or are often wrong. Needs 600 MB. Otherwise only serious ones with high confidence." },
+      { key: "block", label: "Block", type: "flag", hint: "Drop everything from and to the outside address of a serious TCP alert, for the hours set under Protection. The first packets have passed by then." },
+      { key: "ignore", label: "Ignored rules", type: "lines", hint: "One number per line, as shown in Monitor > Threats." },
+      { key: "source", label: "Source", type: "text", hint: "Web address of a tar.gz file with Suricata rules. Empty: Emerging Threats Open. Fetched every day." },
+    ],
+  },
   app_id: {
     tab: "Policies",
     title: "App-ID",
@@ -417,6 +429,7 @@ export const otherPages: Record<string, { tab: string; title: string; superuser?
   traffic: { tab: "Monitor", title: "Traffic" },
   requests: { tab: "Monitor", title: "Site requests" },
   blocked: { tab: "Monitor", title: "Blocked" },
+  threats: { tab: "Monitor", title: "Threats" },
   lists: { tab: "Monitor", title: "Address lists" },
   leases: { tab: "Monitor", title: "DHCP leases" },
   vpn: { tab: "Monitor", title: "VPN" },

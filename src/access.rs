@@ -80,6 +80,7 @@ pub fn changed(a: &Config, b: &Config) -> BTreeSet<Area> {
         app_id,
         policy,
         protection,
+        detection,
         nat,
         proxy,
         certificates,
@@ -96,7 +97,7 @@ pub fn changed(a: &Config, b: &Config) -> BTreeSet<Area> {
     let device = (hostname, ntp, roles, require_codes, ldap, ldap_groups, syslog, email, ha)
         == (&b.hostname, &b.ntp, &b.roles, &b.require_codes, &b.ldap, &b.ldap_groups, &b.syslog, &b.email, &b.ha);
     [
-        (Area::Policy, (policy, app_id, protection) == (&b.policy, &b.app_id, &b.protection)),
+        (Area::Policy, (policy, app_id, protection, detection) == (&b.policy, &b.app_id, &b.protection, &b.detection)),
         (Area::Nat, *nat == b.nat),
         (Area::Objects, objects),
         (Area::Network, network),

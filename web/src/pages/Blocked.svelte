@@ -8,11 +8,11 @@
   interface Blocked {
     address: string;
     reason: string;
-    source: "administrator" | "sites" | "scan" | "login";
+    source: "administrator" | "sites" | "scan" | "login" | "threat";
     until: number;
     blocked: boolean;
   }
-  const sources = { administrator: "administrator", sites: "web sites", scan: "port scan", login: "failed logins" };
+  const sources = { administrator: "administrator", sites: "web sites", scan: "port scan", login: "failed logins", threat: "detection" };
   const get = () => call<Blocked[]>("GET", "blocked").then((r) => r.data);
   let found = $state.raw(get());
   let adding = $state(false);
