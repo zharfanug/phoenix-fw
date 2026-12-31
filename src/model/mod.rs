@@ -64,6 +64,8 @@ pub struct Config {
     #[serde(default)]
     pub policy: Vec<Rule>,
     #[serde(default)]
+    pub protection: Protection,
+    #[serde(default)]
     pub nat: Vec<NatRule>,
     #[serde(default)]
     pub proxy: Proxy,
@@ -103,6 +105,7 @@ impl Config {
             url_categories: vec![],
             app_id: AppId::default(),
             policy: vec![],
+            protection: Protection::default(),
             nat: vec![],
             proxy: Proxy::default(),
             certificates: vec![],
@@ -348,6 +351,37 @@ pub struct Route {
     pub metric: Option<u32>,
 }
 
+/// Against attackers and floods.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Protection {
+    /// Drop everything from those who attack web sites.
+    pub block_attackers: bool,
+    pub block_hours: u16,
+    /// Addresses and groups that are never blocked or limited.
+    pub never_block: Vec<Id>,
+    /// Zones whose clients the limits are for.
+    pub limited: Match,
+    /// For each source address.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub new_sessions_per_second: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub open_sessions: Option<u32>,
+}
+
+impl Default for Protection {
+    fn default() -> Self {
+        Protection {
+            block_attackers: false,
+            block_hours: 4,
+            never_block: vec![],
+            limited: Match::Any,
+            new_sessions_per_second: None,
+            open_sessions: None,
+        }
+    }
+}
+
 /// Certificate of a site: from a public authority, on demand.
 pub const ACME: &str = "acme";
 /// No certificate: the site is not encrypted.
@@ -412,6 +446,9 @@ pub struct Site {
     /// person is logged in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub login_url: Option<Url>,
+    /// Look for attacks in each request.
+    #[serde(default)]
+    pub waf: bool,
     /// Browsers never use the site without encryption again.
     #[serde(default)]
     pub hsts: bool,

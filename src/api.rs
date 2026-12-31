@@ -6,12 +6,12 @@ use crate::{
     apps::{CATALOG, Classes, Known},
     capture, devices,
     diff::diff,
-    directory, ha,
+    directory, guard, ha,
     health::{self, Alerts, Reading},
     leases,
     logs::{self, Filter},
     lookup::{self, Question},
-    model::{Certificate, Config, HostPort, Protocol, PublicKey},
+    model::{Certificate, Cidr, Config, HostPort, Protocol, PublicKey},
     pair::{self, Pair},
     proxy, release,
     store::{self, Apply, Store, now},
@@ -219,6 +219,11 @@ fn only_portal() -> ApiError {
 }
 
 impl Admin {
+    fn policy(&self) -> Result<(), ApiError> {
+        let may = self.rights.edit.contains(&access::Area::Policy);
+        if may { Ok(()) } else { Err(ApiError::forbidden("this needs the right to edit the policy")) }
+    }
+
     fn network(&self) -> Result<(), ApiError> {
         let may = self.rights.edit.contains(&access::Area::Network);
         if may { Ok(()) } else { Err(ApiError::forbidden("this needs the right to edit the network")) }
@@ -296,6 +301,8 @@ pub fn router<A: Apply + Send + 'static>(app: Arc<App<A>>) -> Router {
         .route("/devices/{id}", delete(portal::delete_device::<A>))
         .route("/ospf", get(ospf::<A>))
         .route("/ospf/password", put(set_ospf_password::<A>))
+        .route("/blocked", get(blocked::<A>).post(block::<A>))
+        .route("/blocked/{address}", delete(unblock::<A>))
         .route("/keys", get(keys::<A>).post(add_key::<A>))
         .route("/keys/{id}", delete(delete_key::<A>))
         .route("/hits", get(hits::<A>))
@@ -672,6 +679,68 @@ struct TestLdap {
 #[serde(deny_unknown_fields)]
 struct Key {
     key: String,
+}
+
+async fn blocked<A: Apply + Send + 'static>(State(app): Ctx<A>, _: Admin) -> Reply {
+    blocking(&app, |app| {
+        let c = lock(&app.store).running()?;
+        if !guard::is_on(&c) || !lock(&app.store).system().active() {
+            return ok(json!({"on": false, "list": []}));
+        }
+        let run = guard::RUN.as_ref();
+        let list = guard::decisions(&c, &guard::key(run)).map_err(|e| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, e))?;
+        ok(json!({"on": true, "list": list}))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Block {
+    address: String,
+    hours: u32,
+    reason: String,
+}
+
+/// An address or a network.
+fn any_network(text: &str) -> Result<Cidr, ApiError> {
+    let text = if text.contains('/') { text.to_string() } else { format!("{text}/32") };
+    text.parse().map_err(|e: String| ApiError::new(StatusCode::BAD_REQUEST, e))
+}
+
+async fn block<A: Apply + Send + 'static>(State(app): Ctx<A>, admin: Admin, body: Body<Block>) -> Reply {
+    admin.policy()?;
+    let Json(b) = body?;
+    let bad = |text: &str| Err(ApiError::new(StatusCode::BAD_REQUEST, text));
+    let address = any_network(&b.address)?;
+    if !(1..=8760).contains(&b.hours) {
+        return bad("the time must be 1 to 8760 hours");
+    }
+    if address.len < 8 {
+        return bad("this network is too large");
+    }
+    if b.reason.trim().is_empty() || b.reason.len() > 200 || b.reason.contains(char::is_control) {
+        return bad("a short reason is needed");
+    }
+    blocking(&app, move |app| {
+        if !guard::is_on(&lock(&app.store).running()?) {
+            return Err(ApiError::new(StatusCode::CONFLICT, "blocking is off, see Policies > Protection"));
+        }
+        admin.audit(app, "block address", &format!("{address} for {} h: {}", b.hours, b.reason))?;
+        ok(guard::block(guard::RUN.as_ref(), address, b.hours, &b.reason)
+            .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?)
+    })
+    .await
+}
+
+async fn unblock<A: Apply + Send + 'static>(State(app): Ctx<A>, admin: Admin, Path(address): Path<String>) -> Reply {
+    admin.policy()?;
+    let address = any_network(&address)?;
+    blocking(&app, move |app| {
+        admin.audit(app, "unblock address", &address.to_string())?;
+        ok(guard::unblock(guard::RUN.as_ref(), address).map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?)
+    })
+    .await
 }
 
 /// Which private keys are here, and which certificates of the candidate need

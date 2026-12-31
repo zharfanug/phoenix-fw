@@ -7,6 +7,7 @@
   import Devices from "./pages/Devices.svelte";
   import Directory from "./pages/Directory.svelte";
   import Audit from "./pages/Audit.svelte";
+  import Blocked from "./pages/Blocked.svelte";
   import Capture from "./pages/Capture.svelte";
   import Commit from "./pages/Commit.svelte";
   import Form from "./pages/Form.svelte";
@@ -105,6 +106,7 @@
       {#key page}
         {#if page === "traffic"}<Traffic />
         {:else if page === "requests"}<Requests />
+        {:else if page === "blocked"}<Blocked />
         {:else if page === "leases"}<Leases />
         {:else if page === "vpn"}<Vpn />
         {:else if page === "devices"}<Devices />
@@ -116,7 +118,7 @@
         {:else if page === "releases"}<Releases />
         {:else if page === "admins"}<Admins />
         {:else if page === "audit"}<Audit />
-        {:else if page === "dns" || page === "app_id" || page === "proxy" || page === "portal" || page === "device" || page === "syslog"}<Form {page} />
+        {:else if page === "dns" || page === "app_id" || page === "protection" || page === "proxy" || page === "portal" || page === "device" || page === "syslog"}<Form {page} />
         {:else if page === "certificates"}<List {page} /><Keys />
         {:else if page === "ha"}<Form {page} /><Pair />
         {:else if page === "ospf"}<Form {page} />{#if session.me.rights.superuser}<OspfPassword />{/if}

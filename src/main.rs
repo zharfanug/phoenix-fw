@@ -9,6 +9,7 @@ use phoenixd::{
     api::{self, App},
     apps, devices,
     first_boot::{Password, Settings},
+    guard,
     health::{self, Alerts, Reading},
     logs::{self, Names},
     model::Config,
@@ -150,6 +151,14 @@ async fn serve() -> Res {
             eprintln!("the VPN portal stopped: {e}");
         }
     });
+    let guard = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], guard::ASK)))?;
+    guard.set_nonblocking(true)?;
+    let guard = axum_server::from_tcp(guard)?.serve(guard::router().into_make_service());
+    tokio::spawn(async move {
+        if let Err(e) = guard.await {
+            eprintln!("web application firewall: {e}");
+        }
+    });
     tokio::spawn(check_owners(app.clone()));
     let router = api::router(app.clone()).merge(web::router(Path::new(&web), "/index.html")?);
     let service = router.into_make_service_with_connect_info::<SocketAddr>();
@@ -200,7 +209,7 @@ fn watch(app: &App<System>) {
         }
         let before = store.state().running;
         let undo = store.tick(now()).err().map(|e| format!("undoing the unconfirmed commit failed: {e}"));
-        let follow = store.refresh(now()).err().map(|e| format!("following DHCP leases failed: {e}"));
+        let follow = store.refresh(now()).err().map(|e| format!("following changes failed: {e}"));
         let running = store.state().running;
         let is_active = store.system().active();
         let node = lock(&app.accounts).node().unwrap_or(config.1);

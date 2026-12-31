@@ -5,6 +5,7 @@
 
 use crate::{
     apps::{Classes, FROM_CLIENT, FROM_SERVER},
+    guard,
     model::*,
     proxy,
 };
@@ -35,6 +36,8 @@ pub struct Live {
     pub members: HashMap<Id, BTreeSet<Ipv4Addr>>,
     /// Sessions counted so far, by counter name. A commit keeps them.
     pub hits: HashMap<String, u64>,
+    /// Attackers.
+    pub blocked: BTreeSet<Range>,
     /// Adapters missing from this machine. The fast path cannot name them, and
     /// one missing adapter must not stop every rule from loading.
     pub missing: HashSet<Nic>,
@@ -59,7 +62,7 @@ pub fn render(c: &Config, live: &Live) -> String {
             line(&mut o, format_args!("set {} {{ type ipv4_addr;{now} }}", dynamic_set(&a.id)));
         }
     }
-    for name in c.policy.iter().map(|x| format!("rule_{}", x.id)).chain(["default_deny".into()]) {
+    for name in c.policy.iter().map(|x| format!("rule_{}", x.id)).chain(["default_deny", "blocked", "limited"].map(Into::into)) {
         let n = live.hits.get(&name).unwrap_or(&0);
         line(&mut o, format_args!("counter {name} {{ packets {n} bytes 0 }}"));
     }
@@ -67,6 +70,7 @@ pub fn render(c: &Config, live: &Live) -> String {
     if !fast.is_empty() {
         line(&mut o, format_args!("flowtable fast {{ hook ingress priority filter; devices = {}; counter; }}", nics(&fast)));
     }
+    r.guard(&mut o, &live.blocked);
     r.input(&mut o);
     r.forward(&mut o, !fast.is_empty());
     r.nat(&mut o);
@@ -94,6 +98,41 @@ struct Renderer<'a> {
 }
 
 impl Renderer<'_> {
+    /// Drops attackers before anything else looks at their packets, and those
+    /// who start too much.
+    fn guard(&self, o: &mut String, blocked: &BTreeSet<Range>) {
+        let zoned = self.zones("iifname", &Match::Only(self.c.zones.iter().map(|z| z.id.clone()).collect()));
+        let Some(zoned) = zoned else { return };
+        if guard::is_on(self.c) {
+            let now = elements(blocked);
+            line(o, format_args!("set blocked {{ type ipv4_addr; flags interval;{now} }}"));
+            line(o, format_args!("chain attackers {{\n\t\ttype filter hook prerouting priority raw;"));
+            rule(o, &format!("{zoned}ip saddr @blocked counter name blocked drop"));
+            line(o, format_args!("}}"));
+        }
+        let x = &self.c.protection;
+        let Some(from) = self.zones("iifname", &x.limited).map(|z| if z.is_empty() { zoned } else { z }) else { return };
+        if x.new_sessions_per_second.is_none() && x.open_sessions.is_none() {
+            return;
+        }
+        let spared = elements(&guard::spared(self.c).into_iter().collect());
+        line(o, format_args!("set spared {{ type ipv4_addr; flags interval;{spared} }}"));
+        line(o, format_args!("set starts {{ type ipv4_addr; size 65535; flags dynamic, timeout; timeout 10s; }}"));
+        line(o, format_args!("set open {{ type ipv4_addr; size 65535; flags dynamic; }}"));
+        line(o, format_args!("chain limit_source {{"));
+        if let Some(n) = x.new_sessions_per_second {
+            let burst = n.saturating_mul(2);
+            rule(o, &format!("add @starts {{ ip saddr limit rate over {n}/second burst {burst} packets }} counter name limited drop"));
+        }
+        if let Some(n) = x.open_sessions {
+            rule(o, &format!("add @open {{ ip saddr ct count over {n} }} counter name limited drop"));
+        }
+        line(o, format_args!("}}"));
+        line(o, format_args!("chain limits {{\n\t\ttype filter hook prerouting priority mangle;"));
+        rule(o, &format!("{from}ct state new ip saddr != @spared jump limit_source"));
+        line(o, format_args!("}}"));
+    }
+
     fn input(&self, o: &mut String) {
         line(o, format_args!("chain input {{\n\t\ttype filter hook input priority filter; policy drop;"));
         rule(o, "ct state established,related accept");
@@ -330,6 +369,11 @@ impl Renderer<'_> {
         }
         out
     }
+}
+
+/// The content of a set, for its definition.
+pub(crate) fn elements(ranges: &BTreeSet<Range>) -> String {
+    if ranges.is_empty() { String::new() } else { format!(" elements = {{ {} }};", join(merge_ranges(ranges.iter().copied()))) }
 }
 
 /// Every class, as a range.

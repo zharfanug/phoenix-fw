@@ -139,6 +139,19 @@ export const sections: Record<string, Section> = {
     fresh: {},
     fields: [name, { key: "domains", label: "Domains", type: "lines", required: true, hint: "One per line. example.com also means www.example.com and everything else below it." }],
   },
+  protection: {
+    tab: "Policies",
+    title: "Protection",
+    area: "policy",
+    fields: [
+      { key: "block_attackers", label: "Block attackers of sites", type: "flag", hint: "Looks for scans, guessed passwords and known attacks in the requests to your web sites, and then drops everything from that address in all zones. Monitor > Blocked shows who." },
+      { key: "block_hours", label: "Hours to block", type: "number", required: true },
+      { key: "never_block", label: "Never block", type: "many", options: addresses, hint: "These are not limited either. Include offices and monitoring that use your sites a lot." },
+      { key: "limited", label: "Limit clients in", type: "many", options: zones, any: true, hint: "The zones where the limits below count, for each source address." },
+      { key: "new_sessions_per_second", label: "New sessions per second", type: "number", hint: "Twice as many for a moment. Empty: no limit. Many people can share one address." },
+      { key: "open_sessions", label: "Open sessions", type: "number", hint: "At the same time. Empty: no limit." },
+    ],
+  },
   app_id: {
     tab: "Policies",
     title: "App-ID",
@@ -224,6 +237,7 @@ export const sections: Record<string, Section> = {
       { key: "access", label: "Allowed clients", type: "many", options: addresses, any: true },
       { key: "requests_per_second", label: "Requests per second", type: "number", detail: true, hint: "For each client address, twice as many for a moment. Empty: no limit." },
       { key: "login_url", label: "Login check", type: "text", detail: true, hint: "Is asked about each request (forward auth). For authentik: http://10.0.0.9:9000/outpost.goauthentik.io/auth/traefik. Add another site with the path /outpost.goauthentik.io for its login pages." },
+      { key: "waf", label: "Look for attacks (WAF)", type: "flag", detail: true, hint: "Refuses requests that use known weaknesses. Reads requests up to 10 MB and refuses larger ones, so leave it off where people send large files." },
       { key: "hsts", label: "Only encrypted (HSTS)", type: "flag", detail: true, hint: "Browsers then refuse this site without encryption for a year." },
     ],
   },
@@ -386,6 +400,7 @@ export const tabs = ["Monitor", "Policies", "Objects", "Network", "Sites", "Devi
 export const otherPages: Record<string, { tab: string; title: string; superuser?: boolean }> = {
   traffic: { tab: "Monitor", title: "Traffic" },
   requests: { tab: "Monitor", title: "Site requests" },
+  blocked: { tab: "Monitor", title: "Blocked" },
   leases: { tab: "Monitor", title: "DHCP leases" },
   vpn: { tab: "Monitor", title: "VPN" },
   devices: { tab: "Monitor", title: "VPN devices" },

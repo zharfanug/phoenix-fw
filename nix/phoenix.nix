@@ -34,6 +34,7 @@ let
       RestartSec = 2;
     };
   };
+  crowdsecRules = pkgs.callPackage ./crowdsec-rules.nix { };
   # They start as root and then become the user frr.
   routing = name: description: args: {
     inherit description;
@@ -125,12 +126,14 @@ in
       "net.netfilter.nf_conntrack_tcp_loose" = false;
     };
 
-    users.groups = { kea = { }; unbound = { }; chrony = { }; frr = { }; frrvty = { }; traefik = { }; };
+    users.groups = { kea = { }; unbound = { }; chrony = { }; frr = { }; frrvty = { }; traefik = { }; crowdsec = { }; };
     users.users = {
       kea = { isSystemUser = true; group = "kea"; };
       unbound = { isSystemUser = true; group = "unbound"; };
       chrony = { isSystemUser = true; group = "chrony"; };
       traefik = { isSystemUser = true; group = "traefik"; };
+      # It reads the log of Traefik.
+      crowdsec = { isSystemUser = true; group = "crowdsec"; extraGroups = [ "traefik" ]; };
       frr = { isSystemUser = true; group = "frr"; extraGroups = [ "frrvty" ]; };
       # phoenixd sets the password at first boot.
       admin = { isNormalUser = true; extraGroups = [ "wheel" ]; };
@@ -157,6 +160,8 @@ in
       "d /run/phoenix-kea 0750 kea kea -"
       "d /var/lib/phoenix-traefik 0700 traefik traefik -"
       "d /var/log/phoenix-traefik 0750 traefik traefik -"
+      "f /var/log/phoenix-traefik/access.log 0640 traefik traefik -"
+      "d /var/lib/phoenix-crowdsec 0700 crowdsec crowdsec -"
       "d /var/lib/chrony 0750 chrony chrony -"
       "d /run/phoenix-unbound 0750 unbound unbound -"
       "d /var/lib/unbound 0750 unbound unbound -"
@@ -186,10 +191,11 @@ in
         wantedBy = [ "multi-user.target" ];
         requires = [ "phoenix-closed.service" ];
         after = [ "phoenix-closed.service" "systemd-networkd.service" "systemd-tmpfiles-setup.service" "vmware.service" ];
-        path = with pkgs; [ conntrack-tools frr iproute2 kea keepalived nettools nftables nix open-vm-tools-headless shadow systemd tcpdump unbound util-linux wireguard-tools zstd ];
+        path = with pkgs; [ conntrack-tools crowdsec frr iproute2 kea keepalived nettools nftables nix open-vm-tools-headless shadow systemd tcpdump unbound util-linux wireguard-tools zstd ];
         environment = {
           PHOENIX_ROLE = "${role}";
           PHOENIX_WEB = "${cfg.web}";
+          PHOENIX_CROWDSEC_RULES = "${crowdsecRules}";
           PHOENIX_UPGRADE_KEYS = "${cfg.upgradeKeys}";
           KEA_LOCKFILE_DIR = "/run/phoenix";
           KEA_PIDFILE_DIR = "/run/phoenix";
@@ -283,6 +289,29 @@ in
         writable = [ "/var/lib/phoenix-traefik" "/var/log/phoenix-traefik" ];
       }) {
         serviceConfig.UMask = "0027";
+      };
+
+      phoenix-crowdsec = lib.recursiveUpdate (service {
+        description = "Finds attackers";
+        command = "${pkgs.crowdsec}/bin/crowdsec -c /run/phoenix/crowdsec/config.yaml -no-capi";
+        user = "crowdsec";
+        capabilities = [ ];
+        writable = [ "/var/lib/phoenix-crowdsec" ];
+      }) {
+        path = [ pkgs.crowdsec pkgs.coreutils ];
+        serviceConfig = {
+          Restart = "always";
+          ExecStartPre = pkgs.writeShellScript "phoenix-crowdsec-prepare" ''
+            set -e
+            install -m 0600 ${crowdsecRules}/data/* /var/lib/phoenix-crowdsec/
+            touch /var/lib/phoenix-crowdsec/credentials.yaml
+            chmod 0600 /var/lib/phoenix-crowdsec/credentials.yaml
+            run() { cscli -c /run/phoenix/crowdsec/config.yaml "$@"; }
+            run machines add phoenix --auto --force -f /var/lib/phoenix-crowdsec/credentials.yaml
+            run bouncers delete phoenixd || true
+            run bouncers add phoenixd -k "$(cat /run/phoenix/crowdsec/key)" > /dev/null
+          '';
+        };
       };
 
       phoenix-chrony = service {

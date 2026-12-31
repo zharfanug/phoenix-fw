@@ -4,9 +4,10 @@
 //! running version, so a stale file can never win.
 
 use crate::{
+    accounts::random_text,
     apps::Classes,
     devices::with_devices,
-    ha, leases,
+    guard, ha, leases,
     lookup::Hop,
     model::*,
     nft::{self, Live},
@@ -53,6 +54,10 @@ pub struct System {
     names: BTreeMap<String, Ipv4Addr>,
     /// When to set everything again, in case a service lost it.
     repeat_at: u64,
+    /// Attackers whose packets are dropped.
+    blocked: BTreeSet<Range>,
+    guard_at: u64,
+    guard_failures: u32,
     /// How often sites asked for missing certificates, and when to ask again.
     acme_attempt: u32,
     acme_at: u64,
@@ -73,6 +78,9 @@ impl Default for System {
             members: HashMap::new(),
             names: BTreeMap::new(),
             repeat_at: 0,
+            blocked: BTreeSet::new(),
+            guard_at: 0,
+            guard_failures: 0,
             acme_attempt: 0,
             acme_at: 0,
         }
@@ -186,9 +194,12 @@ const KEEPALIVED: &str = "phoenix-keepalived";
 const ZEBRA: &str = "phoenix-zebra";
 const OSPFD: &str = "phoenix-ospfd";
 const TRAEFIK: &str = "phoenix-traefik";
+const CROWDSEC: &str = "phoenix-crowdsec";
+/// Seconds between two questions to CrowdSec.
+const GUARD_INTERVAL: u64 = 5;
 
 /// Which services run besides ours, and whether this configuration needs them.
-fn services(c: &Config, active: bool) -> [(&'static str, bool); 8] {
+fn services(c: &Config, active: bool) -> [(&'static str, bool); 9] {
     let ha = c.ha.link.is_some();
     let ospf = active && !c.ospf_interfaces.is_empty();
     [
@@ -200,6 +211,7 @@ fn services(c: &Config, active: bool) -> [(&'static str, bool); 8] {
         (ZEBRA, ospf),
         (OSPFD, ospf),
         (TRAEFIK, active && proxy::is_on(c)),
+        (CROWDSEC, active && guard::is_on(c)),
     ]
 }
 
@@ -304,6 +316,64 @@ impl System {
         run("systemctl", &[verb, TRAEFIK]).map(drop)
     }
 
+    /// Runs CrowdSec if something needs it.
+    fn set_guard(&self, c: &Config, active: bool) -> Result<(), String> {
+        if !guard::is_on(c) {
+            return run("systemctl", &["stop", CROWDSEC]).map(drop);
+        }
+        let dir = self.run.join(guard::DIR);
+        let failed = |e: io::Error| format!("write settings of CrowdSec: {e}");
+        fs::create_dir_all(&dir).map_err(failed)?;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).map_err(failed)?;
+        let mut changed = false;
+        if guard::key(&self.run).is_empty() {
+            changed |= put_secret(&dir.join("key"), &random_text(), "crowdsec")?;
+        }
+        let rules = std::env::var("PHOENIX_CROWDSEC_RULES").map_err(|_| "PHOENIX_CROWDSEC_RULES must name the rules of CrowdSec")?;
+        for (name, text) in guard::files(c, &rules, &dir) {
+            changed |= put(&dir.join(name), &text).map_err(failed)?;
+        }
+        let verb = match (active, changed) {
+            (false, _) => "stop",
+            (true, true) => "restart",
+            (true, false) => "start",
+        };
+        // It takes some seconds, and an alert tells if it does not run.
+        run("systemctl", &["--no-block", verb, CROWDSEC]).map(drop)
+    }
+
+    /// Drops who is an attacker now, and nobody else.
+    fn follow_guard(&mut self, now: u64) -> Result<(), String> {
+        let Some(c) = self.current.as_ref().filter(|c| self.active && guard::is_on(c)) else { return Ok(()) };
+        if now < self.guard_at {
+            return Ok(());
+        }
+        self.guard_at = now + GUARD_INTERVAL;
+        let new = match guard::decisions(c, &guard::key(&self.run)) {
+            Ok(all) => guard::blocked(&all),
+            Err(e) => {
+                self.guard_failures += 1;
+                // It may just be starting.
+                return if self.guard_failures < 12 { Ok(()) } else { Err(e) };
+            }
+        };
+        self.guard_failures = 0;
+        if new != self.blocked {
+            let mut cmd = String::from("flush set ip phoenix blocked\n");
+            if !new.is_empty() {
+                cmd += &format!("add element ip phoenix blocked {{ {} }}\n", nft::join(merge_ranges(new.iter().copied())));
+            }
+            run("nft", &[&cmd])?;
+            for r in new.difference(&self.blocked).filter(|r| r.first == r.last) {
+                // Sessions on the fast path do not meet the rule. This fails
+                // when there are none.
+                let _ = run("conntrack", &["-D", "-s", &r.first.to_string()]);
+            }
+            self.blocked = new;
+        }
+        Ok(())
+    }
+
     fn switch_tunnels(&self, active: bool) -> Result<(), String> {
         let file = self.run.join(if active { TUNNELS_UP } else { TUNNELS_DOWN });
         run("ip", &["-batch", &file.to_string_lossy()]).map(drop)
@@ -319,7 +389,7 @@ impl System {
         let Some(c) = &self.current else { return Ok(()) };
         let active = self.is_active(c);
         if active != self.active {
-            for (unit, wanted) in services(c, active).into_iter().filter(|(u, _)| [KEA, ZEBRA, OSPFD, TRAEFIK].contains(u)) {
+            for (unit, wanted) in services(c, active).into_iter().filter(|(u, _)| [KEA, ZEBRA, OSPFD, TRAEFIK, CROWDSEC].contains(u)) {
                 run("systemctl", &[if wanted { "start" } else { "stop" }, unit])?;
             }
             // phoenix-role did it as well, unless it was too early.
@@ -501,7 +571,18 @@ impl Apply for System {
         let c = &c.local(self.node);
         let io = |e: io::Error| format!("write service files: {e}");
         let leases = leases::read(&self.leases, now()).unwrap_or_default();
-        let live = Live { missing: Self::missing(c)?, members: leases::members(c, &leases), hits: hits().unwrap_or_default() };
+        if !guard::is_on(c) {
+            self.blocked.clear();
+        } else if let Ok(all) = guard::decisions(c, &guard::key(&self.run)) {
+            // After a restart of phoenixd nobody may slip in.
+            self.blocked = guard::blocked(&all);
+        }
+        let live = Live {
+            missing: Self::missing(c)?,
+            blocked: self.blocked.clone(),
+            members: leases::members(c, &leases),
+            hits: hits().unwrap_or_default(),
+        };
         let files = self.files(c, &live);
         fs::create_dir_all(&self.network).map_err(io)?;
 
@@ -563,6 +644,7 @@ impl Apply for System {
         }
         self.set_ospf(c, self.active)?;
         self.set_sites(c, self.active)?;
+        self.set_guard(c, self.active)?;
         self.acme_at = now() + 120;
         self.new_secrets = false;
         self.current = Some(c.clone());
@@ -591,7 +673,8 @@ impl Apply for System {
                 self.set_sites(c, true)?;
             }
         }
-        self.follow_leases(now)
+        let guard = self.follow_guard(now);
+        self.follow_leases(now).and(guard)
     }
 
     fn active(&self) -> bool {

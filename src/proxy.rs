@@ -4,7 +4,7 @@
 //! interface of the firewall. Rules send ports 80 and 443 there, on the chosen
 //! interfaces only.
 
-use crate::{model::*, nft::expand, requests, tls};
+use crate::{guard, model::*, nft::expand, requests, tls};
 use base64::{Engine, prelude::BASE64_STANDARD};
 use serde_json::{Map, Value, json};
 use std::{collections::BTreeMap, net::Ipv4Addr, path::Path};
@@ -76,11 +76,12 @@ pub fn dynamic(c: &Config, keys: &BTreeMap<String, String>, attempt: u32) -> Str
         }
 
         let mut used = Vec::new();
-        let mut add = |kind: &str, value: Value| {
-            let name = format!("{id}-{kind}");
+        let mut add_as = |suffix: &str, kind: &str, value: Value| {
+            let name = format!("{id}-{suffix}");
             middlewares.insert(name.clone(), json!({ kind: value }));
             used.push(name);
         };
+        let mut add = |kind: &str, value: Value| add_as(kind, kind, value);
         // Who may not come in at all goes first.
         if let Match::Only(ids) = &s.access {
             add("ipAllowList", json!({"sourceRange": networks(c, ids)}));
@@ -88,6 +89,11 @@ pub fn dynamic(c: &Config, keys: &BTreeMap<String, String>, attempt: u32) -> Str
         if let Some(n) = s.requests_per_second {
             add("rateLimit", json!({"average": n, "burst": u32::from(n) * 2}));
         }
+        if s.waf {
+            let ask = json!({"address": format!("http://127.0.0.1:{}/", guard::ASK), "forwardBody": true, "maxBodySize": guard::MAX_BODY});
+            add_as("waf", "forwardAuth", ask);
+        }
+        let mut add = |kind: &str, value: Value| add_as(kind, kind, value);
         if let Some(url) = &s.login_url {
             // What the client sends under these names is removed.
             add("forwardAuth", json!({"address": url, "authResponseHeadersRegex": "(?i)^(X-Authentik-|Remote-|X-Auth-Request-)"}));
@@ -227,7 +233,7 @@ mod tests {
             "proxy": {"interfaces": ["eth2"], "acme_email": "admin@example.com"},
             "sites": [
                 {"id": "wiki", "name": "Wiki", "hosts": ["wiki.example.com", "docs.example.com"], "servers": ["http://10.0.0.7:8080"],
-                 "certificate": "acme", "access": ["staff"], "requests_per_second": 20, "hsts": true,
+                 "certificate": "acme", "access": ["staff"], "requests_per_second": 20, "hsts": true, "waf": true,
                  "login_url": "http://10.0.0.9:9000/outpost.goauthentik.io/auth/traefik"},
                 {"id": "old", "name": "Old", "hosts": ["old.example.com"], "path": "/app", "servers": ["https://10.0.0.8"],
                  "certificate": "http", "any_server_certificate": true, "health_path": "/up"},
@@ -245,7 +251,7 @@ mod tests {
         let v: Value = serde_json::from_str(&dynamic(&c, &BTreeMap::new(), 0)).unwrap();
         let r = &v["http"]["routers"];
         assert_eq!(r["wiki"]["rule"], "(Host(`wiki.example.com`) || Host(`docs.example.com`))");
-        assert_eq!(r["wiki"]["middlewares"], json!(["wiki-ipAllowList", "wiki-rateLimit", "wiki-forwardAuth", "wiki-headers"]));
+        assert_eq!(r["wiki"]["middlewares"], json!(["wiki-ipAllowList", "wiki-rateLimit", "wiki-waf", "wiki-forwardAuth", "wiki-headers"]));
         assert_eq!(r["wiki"]["tls"]["certResolver"], "acme");
         assert_eq!(r["wiki-http"]["middlewares"], json!(["to-https"]));
         assert_eq!(r["old"]["rule"], "(Host(`old.example.com`)) && PathPrefix(`/app`)");

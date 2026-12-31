@@ -16,6 +16,8 @@ Status: early development, not ready for production.
 - Two firewalls as a pair: when one fails, the other goes on with the same sessions
 - Rules by application and web category (App-ID), without decryption
 - Web sites published through a reverse proxy, with automatic certificates (ACME)
+- Protection for sites: attackers are blocked, a web application firewall (CrowdSec),
+  limits for each source address
 - VPN between sites and for devices (WireGuard), with a portal where people add their
   own devices. OSPF, also through tunnels
 - Signed upgrades. A release that does not start is replaced by the old one
@@ -119,6 +121,25 @@ firewall.
 - Header names with underscores are removed when they look like another header.
 - Monitor > Site requests shows every request, without the part of the address after `?`.
 - A pair shares certificates. Open connections to sites end when the other one takes over.
+
+## Protection
+Policies > Protection:
+
+- Block attackers: CrowdSec reads the requests to your web sites. Scans, guessed
+  passwords and known attacks get an address blocked in all zones, for some hours.
+  Monitor > Blocked shows who and why, and can block or unblock by hand.
+- Limits: new sessions per second and open sessions, for each source address. A commit
+  starts counting again.
+- Never block: addresses that neither counts for. The firewall and its gateways are
+  always spared.
+
+"Look for attacks" in a site turns on the web application firewall. It refuses requests
+that use known weaknesses, and requests over 10 MB. While it does not run, the site
+answers 503.
+
+The rules are part of each release, and the firewall sends nothing to CrowdSec. After a
+start of the machine it takes some seconds until blocked addresses are known again. In a
+pair, each firewall has its own list.
 
 ## OSPF
 Add interfaces and tunnels under Network > OSPF interfaces. They need a zone. Networks

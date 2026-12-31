@@ -57,6 +57,7 @@ impl Config {
         self.check_portal(&mut p);
         self.check_objects(&mut p);
         self.check_sites(&addresses, &mut p);
+        self.check_protection(&zones, &addresses, &mut p);
         check_groups(&self.address_groups, &addresses, &mut p);
         check_groups(&self.service_groups, &services, &mut p);
 
@@ -289,6 +290,21 @@ impl Config {
         }
         for n in self.portal.networks.iter().filter(|n| **n != n.network()) {
             p.push(format!("VPN portal: did you mean {}?", n.network()));
+        }
+    }
+
+    fn check_protection(&self, zones: &HashSet<&Id>, addresses: &HashSet<&Id>, p: &mut Vec<String>) {
+        let x = &self.protection;
+        known("protection", [(&x.limited, zones), (&Match::Only(x.never_block.clone()), addresses)], p);
+        let ids = expand(&x.never_block, &self.address_groups);
+        for a in self.addresses.iter().filter(|a| ids.contains(&a.id) && matches!(a.value, AddressValue::Mac(_))) {
+            p.push(format!("protection: address \"{}\" is a MAC, which does not work here", a.name));
+        }
+        if !(1..=8760).contains(&x.block_hours) {
+            p.push("protection: the time must be 1 to 8760 hours".into());
+        }
+        if [x.new_sessions_per_second, x.open_sessions].contains(&Some(0)) {
+            p.push("protection: limits must be 1 or higher".into());
         }
     }
 

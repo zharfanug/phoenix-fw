@@ -9,6 +9,7 @@ pub mod devices;
 pub mod diff;
 pub mod directory;
 pub mod first_boot;
+pub mod guard;
 pub mod ha;
 pub mod health;
 pub mod leases;

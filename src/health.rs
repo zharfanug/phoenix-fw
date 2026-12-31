@@ -247,6 +247,12 @@ pub fn metrics(
     metric("rule_sessions_total", "counter", "Sessions that met this rule since boot.", rules.collect());
     let denied = hits.get("default_deny").map(|n| (none(), n as &dyn Display));
     metric("default_deny_sessions_total", "counter", "Sessions that met no rule since boot.", denied.into_iter().collect());
+    for (counter, name, help) in [
+        ("blocked", "blocked_packets_total", "Packets dropped because they came from attackers."),
+        ("limited", "limited_packets_total", "Packets dropped because their source started too much."),
+    ] {
+        metric(name, "counter", help, hits.get(counter).map(|n| (none(), n as &dyn Display)).into_iter().collect());
+    }
     let lost = syslog.iter().map(|s| (label("server", &s.server), &s.dropped as &dyn Display));
     metric("syslog_dropped_total", "counter", "Messages lost because the server did not take them.", lost.collect());
     o
