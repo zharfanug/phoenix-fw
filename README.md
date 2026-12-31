@@ -176,6 +176,11 @@ connections it opens, and calls stay clear during large downloads.
 - Out, packets marked for priority (DSCP) go first, such as those of phones.
 - Limits are for interfaces, not for rules or tunnels.
 
+## DNS
+The firewall checks the signatures of names (DNSSEC). A forwarder that does not deliver
+them breaks all names. Then use another one, or turn on Network > DNS, "Accept unsigned
+answers".
+
 ## Address lists
 An address of the type "List from the web" holds what a web address publishes: one
 address, network or range per line; comments and further columns are ignored. Use it in

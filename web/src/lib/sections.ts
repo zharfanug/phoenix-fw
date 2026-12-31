@@ -334,6 +334,7 @@ export const sections: Record<string, Section> = {
     area: "network",
     fields: [
       { key: "forwarders", label: "Forwarders", type: "lines", hint: "One per line. Empty: ask the root servers directly." },
+      { key: "unsigned", label: "Accept unsigned answers", type: "flag", hint: "Names are checked by their signatures (DNSSEC). If no name works although the forwarders answer, they do not deliver signatures. Use others, or turn the check off here: forged answers are then not noticed." },
       { key: "zones", label: "Domain forwarding", type: "rows", columns: ["domain", "servers"], list: "servers", hint: "One per line: domain server,server" },
       { key: "records", label: "Local records", type: "rows", columns: ["name", "ip"], hint: "One per line: name address" },
     ],

@@ -871,6 +871,9 @@ pub struct Reservation {
 #[serde(deny_unknown_fields, default)]
 pub struct Dns {
     pub forwarders: Vec<Ipv4Addr>,
+    /// Do not check signatures (DNSSEC). Some forwarders do not deliver them, and
+    /// then no name could be used.
+    pub unsigned: bool,
     /// Domains that other servers answer.
     pub zones: Vec<DnsZone>,
     pub records: Vec<DnsRecord>,

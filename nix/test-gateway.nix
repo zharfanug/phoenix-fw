@@ -30,6 +30,7 @@
         eth1.ipv4.addresses = [{ address = "198.51.100.2"; prefixLength = 24; }];
       };
       networking.firewall.enable = false;
+      environment.systemPackages = [ pkgs.dnsmasq pkgs.dnsutils ];
       # Answers with the address the request came from.
       services.nginx = {
         enable = true;
@@ -246,6 +247,22 @@
         assert client.succeed("dig +short +time=2 client.lan.example.com @10.1.0.1").strip() == ""
         client.succeed("systemctl start systemd-networkd")
         client.wait_until_succeeds(fetch(80), timeout=30)
+
+    with subtest("a DNS server without signatures"):
+        server.succeed("systemd-run --unit plain-dns dnsmasq -k -p 53 --no-resolv --no-hosts --address=/plain.example.org/198.51.100.7")
+        ask = "dig +short +time=3 +tries=1 plain.example.org @10.1.0.1"
+        def use(unsigned):
+            def change(c):
+                c["dns"] |= {"forwarders": ["198.51.100.2"], "unsigned": unsigned}
+            commit(change)
+        use(False)
+        server.wait_until_succeeds("dig +short plain.example.org @198.51.100.2 | grep 198.51.100.7", timeout=10)
+        assert "198.51.100.7" not in client.execute(ask)[1], "it is not signed"
+        use(True)
+        client.wait_until_succeeds(f"{ask} | grep 198.51.100.7", timeout=15)
+        def before(c):
+            c["dns"] |= {"forwarders": [], "unsigned": False}
+        commit(before)
 
     with subtest("unconfirmed commit is undone"):
         def lock_out(c):

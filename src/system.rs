@@ -908,6 +908,10 @@ fn unbound(c: &Config) -> String {
   prefetch: yes
   auto-trust-anchor-file: "/var/lib/unbound/root.key"
 "#;
+    if c.dns.unsigned {
+        // Without the validator.
+        o += "  module-config: \"iterator\"\n";
+    }
     for z in &c.dns.zones {
         o += &format!("  domain-insecure: \"{}\"\n", z.domain);
         if z.domain.to_string().to_lowercase().ends_with(".in-addr.arpa") {
