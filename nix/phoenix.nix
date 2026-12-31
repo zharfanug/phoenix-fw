@@ -104,7 +104,7 @@ in
     services.timesyncd.enable = false;
     systemd.network.wait-online.enable = false;
 
-    boot.kernelModules = [ "wireguard" "nf_conntrack" "nf_flow_table" "nfnetlink_log" "nf_conntrack_netlink" ];
+    boot.kernelModules = [ "wireguard" "nf_conntrack" "nf_flow_table" "nfnetlink_log" "nfnetlink_queue" "nft_queue" "nf_conntrack_netlink" ];
     boot.kernel.sysctl = {
       "net.ipv4.ip_forward" = true;
       "net.ipv4.conf.all.rp_filter" = 1;

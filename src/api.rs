@@ -3,6 +3,7 @@
 use crate::{
     access::{self, Rights},
     accounts::{self, Account, Accounts, Service, User},
+    apps::{CATALOG, Classes, Known},
     capture, devices,
     diff::diff,
     directory, ha,
@@ -275,6 +276,7 @@ pub fn router<A: Apply + Send + 'static>(app: Arc<App<A>>) -> Router {
         .route("/versions/{n}", get(version::<A>))
         .route("/versions/{n}/load", post(load::<A>))
         .route("/traffic", get(traffic::<A>))
+        .route("/apps", get(catalog::<A>))
         .route("/policy-test", get(policy_test::<A>))
         .route("/capture", get(packet_capture::<A>))
         .route("/leases", get(dhcp_leases::<A>))
@@ -753,6 +755,39 @@ struct PolicyTest {
     /// Use the rules of the candidate. The routes are always the current ones.
     #[serde(default)]
     candidate: bool,
+    /// Name of a protocol or service from the catalog.
+    #[serde(default)]
+    app: Option<String>,
+    #[serde(default)]
+    host: Option<String>,
+}
+
+/// What the policy test should take the session for.
+fn known(t: &PolicyTest, c: &Config) -> Result<Option<Known>, String> {
+    let text = |v: &Option<String>| v.as_deref().map(str::trim).filter(|v| !v.is_empty()).map(str::to_ascii_lowercase);
+    let (app, mut host) = (text(&t.app), text(&t.host));
+    if app.is_none() && host.is_none() {
+        return Ok(None);
+    }
+    let web = match (t.protocol, t.port) {
+        (Protocol::Udp, _) => "quic",
+        (_, Some(80)) => "http",
+        _ => "ssl",
+    };
+    let app = match app {
+        Some(id) => Some(CATALOG.app(&id).ok_or_else(|| format!("{id:?} is not in the list of applications"))?),
+        None => None,
+    };
+    if let Some(domain) = app.and_then(|a| a.domains.first()) {
+        host = host.or(Some(domain.to_string()));
+    }
+    let protocol = app.filter(|a| a.domains.is_empty()).map_or(web, |a| a.id);
+    Ok(Some(Classes::new(c).known(protocol, host.as_deref())))
+}
+
+/// The applications and categories that rules can name.
+async fn catalog<A: Apply + Send + 'static>(State(_): Ctx<A>, _: Admin) -> Reply {
+    ok(json!({"apps": CATALOG.apps, "categories": CATALOG.categories().collect::<Vec<_>>()}))
 }
 
 async fn policy_test<A: Apply + Send + 'static>(State(app): Ctx<A>, _: Admin, q: Result<Query<PolicyTest>, QueryRejection>) -> Reply {
@@ -762,7 +797,8 @@ async fn policy_test<A: Apply + Send + 'static>(State(app): Ctx<A>, _: Admin, q:
         let config = if t.candidate { store.candidate()? } else { store.running()? };
         drop(store);
         let leases = leases::read(leases::DIR.as_ref(), now()).unwrap_or_default();
-        let question = Question { source: t.source, destination: t.destination, protocol: t.protocol, port: t.port };
+        let app = known(&t, &config).map_err(refused)?;
+        let question = Question { source: t.source, destination: t.destination, protocol: t.protocol, port: t.port, app };
         let answer = lookup::answer(&config, &leases::members(&config, &leases), question, system::route);
         ok(answer.map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?)
     })
@@ -1407,6 +1443,7 @@ mod tests {
             "releases",
             "leases",
             "policy-test",
+            "apps",
             "capture",
         ] {
             nobody.expect(401, "GET", p, Value::Null).await;

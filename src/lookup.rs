@@ -2,20 +2,22 @@
 //! anything. It follows the ruleset that [`crate::nft`] writes, and
 //! `tests/packets.rs` compares the two with real packets.
 
-use crate::{devices, model::*, nft::expand};
+use crate::{apps::Known, devices, model::*, nft::expand};
 use serde::Serialize;
 use std::{
     collections::{BTreeSet, HashMap},
     net::Ipv4Addr,
 };
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct Question {
     pub source: Ipv4Addr,
     pub destination: Ipv4Addr,
     pub protocol: Protocol,
     /// Destination port, for TCP and UDP.
     pub port: Option<u16>,
+    /// What the session turns out to be. Needed if a rule asks for it.
+    pub app: Option<Known>,
 }
 
 /// Where the kernel sends packets for an address.
@@ -86,7 +88,7 @@ pub fn answer(
     }
     let l = Lookup { c, members, q };
     // Packets are only accepted where their source is routed to.
-    let input = route(q.source)?;
+    let input = route(l.q.source)?;
     if input.local {
         return Err("the source is the firewall itself, rules do not apply to it".into());
     }
@@ -95,7 +97,7 @@ pub fn answer(
 
     let dnat = nat().find(|x| x.dnat.is_some() && l.zone(&x.from, &input) && l.rest(&x.source, &x.destination, &x.services));
     let destination_nat = dnat.map(|x| Nat { rule: x.name.clone(), address: x.dnat, port: x.dnat_port });
-    let output = route(dnat.and_then(|x| x.dnat).unwrap_or(q.destination))?;
+    let output = route(dnat.and_then(|x| x.dnat).unwrap_or(l.q.destination))?;
     let done = |action, reason, source_nat| Answer {
         action,
         reason,
@@ -105,7 +107,7 @@ pub fn answer(
         source_nat,
     };
     if output.local {
-        let port = dnat.and_then(|x| x.dnat_port).or(q.port);
+        let port = dnat.and_then(|x| x.dnat_port).or(l.q.port);
         let action = if l.reaches_firewall(&input, port) { Action::Allow } else { Action::Deny };
         return Ok(done(action, Reason::Firewall, None));
     }
@@ -113,10 +115,17 @@ pub fn answer(
     let (Some(from), Some(to)) = (l.zone_of(&input), l.zone_of(output_nic)) else {
         return Ok(done(Action::Deny, Reason::Management, None));
     };
-    let rule = c
+    let mut candidates = c
         .policy
         .iter()
-        .find(|x| !x.disabled && l.zone(&x.from, &input) && l.zone(&x.to, output_nic) && l.rest(&x.source, &x.destination, &x.services));
+        .filter(|x| !x.disabled && l.zone(&x.from, &input) && l.zone(&x.to, output_nic) && l.rest(&x.source, &x.destination, &x.services));
+    let rule = match &l.q.app {
+        Some(app) => candidates.find(|x| app.meets(x)),
+        None => candidates.next(),
+    };
+    if let Some(x) = rule.filter(|x| l.q.app.is_none() && x.looks_inside()) {
+        return Err(format!("rule \"{}\" asks for the application: give a host name or an application", x.name));
+    }
     let (action, reason) = match rule {
         Some(x) => (x.action, Reason::Rule(x.name.clone())),
         None if from == to => (Action::Allow, Reason::SameZone),
@@ -229,8 +238,38 @@ mod tests {
             let own = Ipv4Addr::from(own);
             Ok(Hop { interface: if ip == own { "lo".into() } else { interface.into() }, local: ip == own, own: Some(own) })
         };
-        let q = Question { source: source.parse().unwrap(), destination: destination.parse().unwrap(), protocol, port };
+        let q = Question { source: source.parse().unwrap(), destination: destination.parse().unwrap(), protocol, port, app: None };
         answer(&serde_json::from_value(config()).unwrap(), &members, q, route)
+    }
+
+    #[test]
+    fn rules_with_applications() {
+        let mut c = config();
+        let any = json!(["any"]);
+        c["policy"] = json!([
+            {"id": "tube", "name": "No tube", "from": any, "to": any, "source": any, "destination": any, "services": ["web"], "apps": ["youtube"], "action": "deny"},
+            {"id": "all", "name": "All", "from": any, "to": any, "source": any, "destination": any, "services": any, "action": "allow"}
+        ]);
+        let c: Config = serde_json::from_value(c).unwrap();
+        assert_eq!(c.problems(), Vec::<String>::new());
+        let classes = crate::apps::Classes::new(&c);
+        let ask = |port, host: Option<&str>| {
+            let own = Some([198, 51, 100, 1].into());
+            let route = |ip: Ipv4Addr| Ok(Hop { interface: if ip.octets()[0] == 10 { "eth1" } else { "eth2" }.into(), local: false, own });
+            let app = host.map(|h| classes.known("ssl", Some(h)));
+            let q = Question {
+                source: [10, 1, 0, 5].into(),
+                destination: [192, 0, 2, 1].into(),
+                protocol: Protocol::Tcp,
+                port: Some(port),
+                app,
+            };
+            answer(&c, &HashMap::new(), q, route).map(|a| a.action)
+        };
+        assert_eq!(ask(80, Some("m.youtube.com")), Ok(Action::Deny));
+        assert_eq!(ask(80, Some("example.com")), Ok(Action::Allow));
+        assert!(ask(80, None).unwrap_err().contains("No tube"));
+        assert_eq!(ask(443, None), Ok(Action::Allow), "that rule does not ask");
     }
 
     #[test]

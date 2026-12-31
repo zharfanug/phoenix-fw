@@ -5,7 +5,7 @@
   import { fromForm, sections, toForm } from "../lib/sections";
   import { session, type Item } from "../lib/state.svelte";
 
-  let { page }: { page: "dns" | "portal" | "ospf" | "device" | "ha" | "ldap" | "syslog" } = $props();
+  let { page }: { page: "dns" | "app_id" | "portal" | "ospf" | "device" | "ha" | "ldap" | "syslog" } = $props();
   const section = untrack(() => sections[page]!);
   // The device page edits top-level values, the others their own section.
   const top = untrack(() => page === "device");

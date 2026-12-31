@@ -14,6 +14,7 @@ Status: early development, not ready for production.
 - Administrators from LDAP (FreeIPA, Active Directory) by group, login codes (TOTP)
 - Alerts, syslog forwarding (UDP, TCP, TLS), metrics for Prometheus
 - Two firewalls as a pair: when one fails, the other goes on with the same sessions
+- Rules by application and web category (App-ID), without decryption
 - VPN between sites and for devices (WireGuard), with a portal where people add their
   own devices. OSPF, also through tunnels
 - Signed upgrades. A release that does not start is replaced by the old one
@@ -79,6 +80,27 @@ listed under Monitor > VPN devices. When the directory no longer gives someone a
 their devices are blocked within about five minutes. While no directory server answers,
 nothing changes.
 
+## Applications
+A security rule can ask for applications and categories, besides addresses and ports:
+block YouTube, allow only SSH and DNS, or allow web sites of your own list. The host
+name comes from TLS, QUIC and HTTP; protocols such as SSH, RDP or BitTorrent are
+recognised by their first bytes. Nothing is decrypted.
+
+- The list of services is built in (`src/apps/catalog.txt`). Add your own domains under
+  Objects > URL categories.
+- The first packets of a session pass until it is known, usually with the third packet.
+  Then the first rule that matches decides, as always. What is refused at that point gets
+  an answer, so programs do not wait.
+- A protocol includes the services that use it: a rule for "TLS" also matches YouTube.
+  Put the rule that blocks first.
+- Sessions that nothing recognises are "Unknown TCP" or "Unknown UDP". They only pass if
+  a rule names them or asks for no application.
+- Rules without applications do not look into packets. Policies > App-ID turns that on
+  for all allowed traffic, so the log shows it.
+- A client can lie about the host name, and Encrypted Client Hello hides it. Block the
+  category "VPN and proxy" and DNS over HTTPS where that matters. Only the first host
+  name of a session counts.
+
 ## OSPF
 Add interfaces and tunnels under Network > OSPF interfaces. They need a zone. Networks
 with users should be passive: announced, but without neighbours. What neighbours and
@@ -131,7 +153,7 @@ new password for the web interface and turns the login codes of `admin` off.
 
 ## Test
     tests/run.sh        # unit tests, packets through real rules, a real LDAP server
-    nix/run.sh check    # virtual networks: a gateway, directory logins, a pair
+    nix/run.sh check    # virtual networks: a gateway, directory logins, a pair, VPN, App-ID
     nix/run.sh boot     # the disk image: boot, login, resize, upgrades
 
 ## License

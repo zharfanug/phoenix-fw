@@ -1,5 +1,5 @@
 use super::*;
-use crate::{access, nft::SESSION_PORT, tls};
+use crate::{access, apps::CATALOG, nft::SESSION_PORT, tls};
 use std::collections::{HashMap, HashSet};
 
 impl Config {
@@ -22,6 +22,19 @@ impl Config {
         for r in self.roles.iter().filter(|r| access::BUILT_IN.contains(&r.id.to_string().as_str())) {
             p.push(format!("role \"{}\": {} is built in", r.name, r.id));
         }
+        let apps = CATALOG.apps.iter().filter_map(|a| a.id.parse().ok()).collect::<Vec<Id>>();
+        let apps: HashSet<&Id> = apps.iter().collect();
+        let built_in = CATALOG.categories().filter_map(|c| c.parse().ok()).collect::<Vec<Id>>();
+        let mut categories = unique("URL category", self.url_categories.iter().map(|u| (&u.id, &u.name)), &mut p);
+        for u in &self.url_categories {
+            if built_in.contains(&u.id) {
+                p.push(format!("URL category \"{}\": {} is built in", u.name, u.id));
+            }
+            if u.domains.is_empty() {
+                p.push(format!("URL category \"{}\": no domains", u.name));
+            }
+        }
+        categories.extend(&built_in);
         unique("rule", self.policy.iter().map(|r| (&r.id, &r.name)), &mut p);
         unique("NAT rule", self.nat.iter().map(|r| (&r.id, &r.name)), &mut p);
 
@@ -45,7 +58,15 @@ impl Config {
             let w = format!("rule \"{}\"", r.name);
             known(
                 &w,
-                [(&r.from, &zones), (&r.to, &zones), (&r.source, &addresses), (&r.destination, &addresses), (&r.services, &services)],
+                [
+                    (&r.from, &zones),
+                    (&r.to, &zones),
+                    (&r.source, &addresses),
+                    (&r.destination, &addresses),
+                    (&r.services, &services),
+                    (&r.apps, &apps),
+                    (&r.categories, &categories),
+                ],
                 &mut p,
             );
         }
@@ -455,7 +476,8 @@ mod tests {
                           {"id": "vm", "name": "VM", "type": "mac", "value": "00:50:56:00:00:01"}],
             "address_groups": [{"id": "grp", "name": "Group", "members": ["web"]}],
             "services": [{"id": "http", "name": "HTTP", "protocol": "tcp", "ports": "80"}],
-            "policy": [{"id": "r1", "name": "Out", "from": ["lan"], "to": ["wan"], "source": ["any"], "destination": ["any"], "services": ["any"], "action": "allow"}],
+            "policy": [{"id": "r1", "name": "Out", "from": ["lan"], "to": ["wan"], "source": ["any"], "destination": ["any"], "services": ["any"], "apps": ["any"], "categories": ["any"], "action": "allow"}],
+            "url_categories": [],
             "nat": [{"id": "n1", "name": "Out", "from": ["lan"], "to": ["wan"], "source": ["any"], "destination": ["any"], "services": ["any"], "snat": "interface"}],
             "dhcp": [{"interface": "eth1", "ranges": ["10.1.0.100-10.1.0.200"]}],
             "ldap": {"servers": ["ipa.example.com", "10.1.0.5:6360"], "bind_dn": "uid=fw,dc=example,dc=com", "base_dn": "dc=example,dc=com"},
@@ -491,6 +513,10 @@ mod tests {
             ("/address_groups/0/members", json!(["grp"]), "contains itself"),
             ("/address_groups/0/members", json!([]), "is empty"),
             ("/policy/0/source", json!(["nope"]), "unknown nope"),
+            ("/policy/0/apps", json!(["nope"]), "unknown nope"),
+            ("/policy/0/categories", json!(["youtube"]), "unknown youtube"),
+            ("/url_categories", json!([{"id": "games", "name": "G", "domains": ["example.com"]}]), "built in"),
+            ("/url_categories", json!([{"id": "mine", "name": "G", "domains": []}]), "no domains"),
             ("/policy/0/source", json!([]), "is empty"),
             ("/policy/0/source", json!(["any", "web"]), "valid id"),
             ("/policy/0/action", json!("ok"), "unknown variant"),

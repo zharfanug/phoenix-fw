@@ -28,19 +28,29 @@ export interface Adapter {
   addresses: string[];
 }
 
+/** The applications that rules can name. Protocols have no category. */
+export interface Catalog {
+  apps: { id: string; name: string; category: string | null; domains: string[] }[];
+  categories: string[];
+}
+
 /** Everything the pages share. The candidate here is a copy of the server's. */
 class Session {
   me = $state<Me | null>(null);
   config = $state.raw<Config>({});
   status = $state<Status>({ running: 0, undo_at: null, now: 0, alerts: 0, ha: null });
   adapters = $state<Adapter[]>([]);
+  catalog = $state.raw<Catalog>({ apps: [], categories: [] });
   /** Difference between the firewall's clock and ours, in seconds. */
   skew = 0;
   #tag = "";
 
   async start() {
     const me = (await call<Me>("GET", "me")).data;
-    if (!me.codes_required) await this.reload();
+    if (!me.codes_required) {
+      this.catalog = (await call<Catalog>("GET", "apps")).data;
+      await this.reload();
+    }
     // Last: it shows the pages, and their forms copy the configuration once.
     this.me = me;
   }

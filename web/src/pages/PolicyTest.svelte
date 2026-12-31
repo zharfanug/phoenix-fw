@@ -1,5 +1,6 @@
 <script lang="ts">
   import { call, errorText } from "../lib/api";
+  import { session } from "../lib/state.svelte";
 
   type Side = { interface: string; zone: string | null };
   type Nat = { rule: string; address: string | null; port: number | null };
@@ -11,7 +12,7 @@
     destination_nat: Nat | null;
     source_nat: Nat | null;
   }
-  let form = $state({ source: "", destination: "", protocol: "tcp", port: "443", candidate: "false" });
+  let form = $state({ source: "", destination: "", protocol: "tcp", port: "443", app: "", host: "", candidate: "false" });
   let answer = $state.raw<Answer | null>(null);
   let error = $state("");
 
@@ -49,10 +50,14 @@
   <label>Destination <input required bind:value={form.destination} placeholder="192.0.2.1" /></label>
   <label>Protocol <select bind:value={form.protocol}><option>tcp</option><option>udp</option><option>icmp</option></select></label>
   {#if form.protocol !== "icmp"}<label>Port <input type="number" min="1" max="65535" required bind:value={form.port} /></label>{/if}
+  <label>Host name <input bind:value={form.host} placeholder="www.example.com" /></label>
+  <label>Application
+    <select bind:value={form.app}><option value="">by host name</option>{#each session.catalog.apps as a (a.id)}<option value={a.id}>{a.name}</option>{/each}</select>
+  </label>
   <label>Rules <select bind:value={form.candidate}><option value="false">Running</option><option value="true">Candidate</option></select></label>
   <button class="primary">Test</button>
 </form>
-<p class="dim">Use the addresses the client uses, before any NAT. Routes are always the current ones, also for the candidate.</p>
+<p class="dim">Use the addresses the client uses, before any NAT. Routes are always the current ones, also for the candidate. Host name or application are only needed when a rule asks for them.</p>
 <div role="status">
   {#if error}<p class="error">{error}</p>{/if}
   {#if answer}

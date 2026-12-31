@@ -32,6 +32,9 @@ export interface Section {
   superuser?: boolean;
 }
 
+/** `social_media` as text. */
+const label = (id: string) => (id === "ai" ? "AI" : (id[0]!.toUpperCase() + id.slice(1)).replaceAll("_", " ").replace(/ dns$/i, " DNS").replace(/^Vpn/, "VPN"));
+
 const items = (key: string): Item[] => session.config[key] ?? [];
 const named = (...keys: string[]) => () => keys.flatMap(items).map((x): Option => [x.id, x.name]);
 const same = (...values: string[]) => () => values.map((v): Option => [v, v]);
@@ -51,6 +54,24 @@ const match: Field[] = [
   { key: "destination", label: "Destination", type: "many", options: addresses, any: true },
   { key: "services", label: "Service", type: "many", options: services, any: true },
 ];
+const appFields: Field[] = [
+  {
+    key: "apps",
+    label: "Application",
+    type: "many",
+    options: () => session.catalog.apps.map((a): Option => [a.id, a.category ? `${a.name} (${label(a.category)})` : `${a.name}, protocol`]),
+    any: true,
+    hint: "Known after the first packets, which pass. Services are recognised by the host name in TLS, QUIC and HTTP. A protocol such as TLS includes every service that uses it.",
+  },
+  {
+    key: "categories",
+    label: "Category",
+    type: "many",
+    options: () => [...named("url_categories")(), ...session.catalog.categories.map((c): Option => [c, label(c)])],
+    any: true,
+    hint: "Your own URL categories and the built-in ones. A rule with applications and categories needs both to match.",
+  },
+];
 const matchAll = { from: ["any"], to: ["any"], source: ["any"], destination: ["any"], services: ["any"] };
 
 export const sections: Record<string, Section> = {
@@ -60,10 +81,11 @@ export const sections: Record<string, Section> = {
     area: "policy",
     id: true,
     ordered: true,
-    fresh: { ...matchAll, action: "allow", log: true },
+    fresh: { ...matchAll, apps: ["any"], categories: ["any"], action: "allow", log: true },
     fields: [
       name,
       ...match,
+      ...appFields,
       { key: "action", label: "Action", type: "pick", options: same("allow", "deny", "reject") },
       { key: "log", label: "Log", type: "flag" },
       disabled,
@@ -109,6 +131,22 @@ export const sections: Record<string, Section> = {
     fields: [name, { key: "protocol", label: "Protocol", type: "pick", options: same("tcp", "udp", "icmp") }, { key: "ports", label: "Ports", type: "text", hint: "80,443,8000-8080. Empty: all." }],
   },
   service_groups: { tab: "Objects", title: "Service groups", area: "objects", id: true, fresh: { members: [] }, fields: [name, { key: "members", label: "Members", type: "many", options: services }] },
+  url_categories: {
+    tab: "Objects",
+    title: "URL categories",
+    area: "objects",
+    id: true,
+    fresh: {},
+    fields: [name, { key: "domains", label: "Domains", type: "lines", required: true, hint: "One per line. example.com also means www.example.com and everything else below it." }],
+  },
+  app_id: {
+    tab: "Policies",
+    title: "App-ID",
+    area: "policy",
+    fields: [
+      { key: "all", label: "Look at all traffic", type: "flag", hint: "Then the traffic log shows the application of every allowed session. Without it, only rules with an application or category look, and other sessions take the fast path from their first packet." },
+    ],
+  },
   interfaces: {
     tab: "Network",
     title: "Interfaces",
@@ -326,7 +364,7 @@ export const newId = () => "o" + Array.from(crypto.getRandomValues(new Uint8Arra
 /** Text of one table cell. */
 export function cell(f: Field, x: Item): string {
   const v = x[f.key];
-  if (v === undefined || v === null) return "";
+  if (v === undefined || v === null) return f.type === "many" && f.any ? "any" : "";
   switch (f.type) {
     case "flag":
       return v ? "yes" : "";
@@ -349,7 +387,7 @@ export function toForm(fields: Field[], x: Item): Item {
   for (const f of fields) {
     const v = x[f.key];
     if (f.type === "flag") out[f.key] = !!v;
-    else if (f.type === "many") out[f.key] = [...(v ?? [])];
+    else if (f.type === "many") out[f.key] = [...(v ?? (f.any ? ["any"] : []))];
     else if (f.type === "lines") out[f.key] = (v ?? []).join("\n");
     else if (f.type === "rows") out[f.key] = (v ?? []).map((r: Item) => f.columns.map((c) => (c === f.list ? r[c].join(",") : (r[c] ?? ""))).join(" ").trim()).join("\n");
     else if (f.type === "pick") out[f.key] = v ?? f.options()[0]?.[0] ?? "";

@@ -7,7 +7,7 @@ use phoenixd::{
     access::SUPERUSER,
     accounts::{self, Accounts, MIN_PASSWORD},
     api::{self, App},
-    devices,
+    apps, devices,
     first_boot::{Password, Settings},
     health::{self, Alerts, Reading},
     logs::{self, Names},
@@ -121,9 +121,19 @@ async fn serve() -> Res {
         Some(Names::new(&c))
     };
     // A damaged log must not stop the firewall.
-    if let Err(e) = logs::collect(&app.logs(), app.syslog.clone(), new_names) {
-        eprintln!("the traffic log is off: {e}");
-    }
+    let log = logs::collect(&app.logs(), app.syslog.clone(), new_names).inspect_err(|e| eprintln!("the traffic log is off: {e}")).ok();
+    let classes = lock(&app.store).system().classes();
+    std::thread::spawn(move || {
+        apps::run(
+            &classes,
+            Box::new(move |id, found| {
+                if let Some(log) = &log {
+                    let service = found.host.as_deref().and_then(|h| apps::CATALOG.service(h));
+                    log.add(id, service.map_or(found.protocol, |s| s.id), found.host.as_deref());
+                }
+            }),
+        )
+    });
     let timer = app.clone();
     std::thread::spawn(move || watch(&timer));
     let timer = app.clone();

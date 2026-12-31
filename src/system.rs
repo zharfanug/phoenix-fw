@@ -4,6 +4,7 @@
 //! running version, so a stale file can never win.
 
 use crate::{
+    apps::Classes,
     devices::with_devices,
     ha, leases,
     lookup::Hop,
@@ -24,6 +25,7 @@ use std::{
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     process::Command,
+    sync::{Arc, Mutex, PoisonError},
     time::Duration,
 };
 
@@ -41,6 +43,8 @@ pub struct System {
     active: bool,
     /// The configuration in effect, as this firewall sees it.
     current: Option<Config>,
+    /// How sessions are sorted for the rules in effect.
+    classes: Arc<Mutex<Arc<Classes>>>,
     secrets: Secrets,
     /// Services do not have them yet.
     new_secrets: bool,
@@ -60,12 +64,20 @@ impl Default for System {
             node: 1,
             active: true,
             current: None,
+            classes: Arc::new(Mutex::new(Arc::new(Classes::new(&Config::empty("phoenix".parse().expect("a valid name")))))),
             secrets: Secrets::default(),
             new_secrets: false,
             members: HashMap::new(),
             names: BTreeMap::new(),
             repeat_at: 0,
         }
+    }
+}
+
+impl System {
+    /// For [`crate::apps::run`]. Changes with each commit.
+    pub fn classes(&self) -> Arc<Mutex<Arc<Classes>>> {
+        self.classes.clone()
     }
 }
 
@@ -456,6 +468,7 @@ impl Apply for System {
 
         put(&self.nft(), &files[&self.nft()]).map_err(io)?;
         run("nft", &["-f", &self.nft().to_string_lossy()])?;
+        *self.classes.lock().unwrap_or_else(PoisonError::into_inner) = Arc::new(Classes::new(c));
         run("hostname", &[&c.hostname.to_string()])?;
 
         if c.ha.link.is_some() {

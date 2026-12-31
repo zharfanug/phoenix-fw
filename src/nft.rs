@@ -3,7 +3,10 @@
 //! Security rules see addresses and ports as the client sent them, before NAT,
 //! and the zones the packet really passes through.
 
-use crate::model::*;
+use crate::{
+    apps::{Classes, FROM_CLIENT, FROM_SERVER},
+    model::*,
+};
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     fmt::Write,
@@ -15,6 +18,11 @@ pub const LOG_GROUP: u16 = 1;
 
 /// Connections to the VPN portal.
 const PORTAL: &str = "tcp dport 4443";
+
+/// Marks of a session: its application is not known yet, or it was refused when
+/// it was. Others have none.
+const PENDING: u8 = 1;
+const REFUSED: u8 = 2;
 
 /// Port for the session table of the other firewall.
 pub const SESSION_PORT: u16 = 3780;
@@ -40,7 +48,9 @@ pub fn dynamic_set(id: &Id) -> String {
 /// configuration must have no [`Config::problems`].
 pub fn render(c: &Config, live: &Live) -> String {
     let mut o = String::from(PREAMBLE);
-    let r = Renderer { c };
+    // Without such rules, packets never leave the kernel.
+    let classes = (c.app_id.all || c.policy.iter().any(|r| !r.disabled && r.looks_inside())).then(|| Classes::new(c));
+    let r = Renderer { c, classes };
     for a in &c.addresses {
         if matches!(a.value, AddressValue::Mac(_)) {
             let now = live.members.get(&a.id).filter(|m| !m.is_empty());
@@ -78,6 +88,8 @@ table ip phoenix {
 
 struct Renderer<'a> {
     c: &'a Config,
+    /// Only if a rule asks for applications.
+    classes: Option<Classes>,
 }
 
 impl Renderer<'_> {
@@ -125,13 +137,28 @@ impl Renderer<'_> {
     }
 
     fn forward(&self, o: &mut String, fast: bool) {
+        let looks = self.classes.is_some();
+        // After an answer there is nothing to hide, so tell the client at once
+        // instead of letting it wait.
+        let (accept, refuse) = if looks {
+            line(o, format_args!("chain refuse {{"));
+            rule(o, "meta mark 0 drop");
+            rule(o, &format!("ct mark set {REFUSED}"));
+            rule(o, "meta l4proto tcp reject with tcp reset");
+            rule(o, "reject with icmp type admin-prohibited");
+            line(o, format_args!("}}"));
+            ("ct mark set 0 accept", "goto refuse")
+        } else {
+            ("accept", "drop")
+        };
         line(o, format_args!("chain forward {{\n\t\ttype filter hook forward priority filter; policy drop;"));
         let tunnels: Vec<_> = self.c.tunnels.iter().map(|t| t.name.nic()).collect();
         if fast {
             // The fast path does not know how to encrypt.
             let slow: String =
                 ["iifname", "oifname"].iter().filter(|_| !tunnels.is_empty()).map(|s| format!("{s} != {} ", nics(&tunnels))).collect();
-            rule(o, &format!("{slow}ct state established meta l4proto {{ tcp, udp }} flow add @fast"));
+            let known = if looks { "ct mark 0 " } else { "" };
+            rule(o, &format!("{slow}{known}ct state established meta l4proto {{ tcp, udp }} flow add @fast"));
         }
         for t in &self.c.tunnels {
             // Room for the encryption, for those who ignore "packet too big".
@@ -139,30 +166,61 @@ impl Renderer<'_> {
                 rule(o, &format!("{side} \"{}\" tcp flags & (syn | rst) == syn tcp option maxseg size set {}", t.name, t.mtu() - 40));
             }
         }
-        rule(o, "ct state established,related accept");
+        if let Some(c) = &self.classes {
+            // A session goes to phoenixd until it is known. Then its packet
+            // comes back with the class as mark and passes the rules below.
+            rule(o, "ct state related accept");
+            rule(o, &format!("ct mark {REFUSED} drop"));
+            rule(o, &format!("ct mark {PENDING} meta mark 0 ct direction original queue to {FROM_CLIENT}"));
+            rule(o, &format!("ct mark {PENDING} meta mark 0 queue to {FROM_SERVER}"));
+            rule(o, "ct mark 0 ct state established accept");
+            // A class of other rules, during a commit. The client tries again.
+            rule(o, &format!("meta mark != 0 meta mark != {} drop", all_marks(c)));
+        } else {
+            rule(o, "ct state established,related accept");
+        }
         rule(o, "ct state invalid drop");
         // Interfaces without a zone are for management, also when a rule says "any".
         let zoned: Vec<_> = self.c.ports().filter(|i| i.zone.is_some()).map(|i| i.name).collect();
-        let deny = format!("counter name default_deny log prefix \"deny:default\" group {LOG_GROUP} drop");
+        let deny = format!("counter name default_deny log prefix \"deny:default\" group {LOG_GROUP} {refuse}");
         for side in ["iifname", "oifname"] {
             let others = if zoned.is_empty() { String::new() } else { format!("{side} != {} ", nics(&zoned)) };
             rule(o, &format!("{others}{deny}"));
         }
         for x in self.c.policy.iter().filter(|x| !x.disabled) {
             let (word, verdict) = match x.action {
-                Action::Allow => ("allow", "accept"),
-                Action::Deny => ("deny", "drop"),
+                Action::Allow => ("allow", accept),
+                Action::Deny => ("deny", refuse),
                 Action::Reject => ("reject", "reject with icmp type admin-prohibited"),
             };
             let log = if x.log { format!("log prefix \"{word}:{}\" group {LOG_GROUP} ", x.id) } else { String::new() };
+            // Which classes it takes, or `None` if it need not know.
+            let marks = match &self.classes {
+                Some(c) if x.looks_inside() => Some(join(c.of(x))),
+                Some(c) if self.c.app_id.all && x.action == Action::Allow => Some(all_marks(c)),
+                _ => None,
+            };
             for m in self.matches(&x.from, &x.to, &x.source, &x.destination, &x.services) {
-                rule(o, &format!("{m}counter name rule_{} {log}{verdict}", x.id));
+                let class = match &marks {
+                    None => String::new(),
+                    Some(list) => {
+                        rule(o, &format!("{m}meta mark 0 ct mark set {PENDING} queue to {FROM_CLIENT}"));
+                        if list.is_empty() {
+                            continue;
+                        }
+                        format!("meta mark {{ {list} }} ")
+                    }
+                };
+                if x.action == Action::Reject && looks {
+                    rule(o, &format!("{m}{class}meta mark != 0 counter name rule_{} {log}goto refuse", x.id));
+                }
+                rule(o, &format!("{m}{class}counter name rule_{} {log}{verdict}", x.id));
             }
         }
         for z in &self.c.zones {
             let own = self.nics_in(&z.id);
             if !own.is_empty() {
-                rule(o, &format!("iifname {0} oifname {0} accept", nics(&own)));
+                rule(o, &format!("iifname {0} oifname {0} {accept}", nics(&own)));
             }
         }
         rule(o, &deny);
@@ -261,6 +319,12 @@ impl Renderer<'_> {
         }
         out
     }
+}
+
+/// Every class, as a range.
+fn all_marks(c: &Classes) -> String {
+    let (first, last) = c.range();
+    if first == last { first.to_string() } else { format!("{first}-{last}") }
 }
 
 /// Replaces groups, also nested ones, with everything they contain.

@@ -7,7 +7,8 @@
 //! Needs root and network tools, so it only runs through tests/run.sh.
 
 use phoenixd::{
-    logs::{self, Filter, Names},
+    apps::{self, Classes},
+    logs::{self, AppLog, Filter, Names},
     lookup::{self, Question},
     model::{Action, Config, Protocol},
     nft::{self, Live},
@@ -18,7 +19,9 @@ use std::{
     cell::RefCell,
     collections::HashMap,
     io::Write,
+    path::Path,
     process::{Child, Command, Stdio},
+    sync::{Arc, LazyLock, Mutex},
     thread::sleep,
     time::Duration,
 };
@@ -78,6 +81,10 @@ thread_local! {
     static LOADED: RefCell<Option<Config>> = const { RefCell::new(None) };
 }
 
+/// How the loaded rules sort sessions.
+static CLASSES: LazyLock<Mutex<Arc<Classes>>> =
+    LazyLock::new(|| Mutex::new(Arc::new(Classes::new(&serde_json::from_value(base()).unwrap()))));
+
 /// The policy test must say what the packets just showed.
 fn compare(ns: &str, addr: &str, port: u16, got: &str) {
     let Some(c) = LOADED.with_borrow(|c| c.clone()) else { return };
@@ -85,7 +92,7 @@ fn compare(ns: &str, addr: &str, port: u16, got: &str) {
     let source = format!("{ip}.2").parse().unwrap();
     let set = run("nft list set ip phoenix dyn_vm");
     let members = set.contains("10.1.0.2").then(|| "10.1.0.2".parse().unwrap()).into_iter().collect();
-    let q = Question { source, destination: addr.parse().unwrap(), protocol: Protocol::Tcp, port: Some(port) };
+    let q = Question { source, destination: addr.parse().unwrap(), protocol: Protocol::Tcp, port: Some(port), app: None };
     let a = lookup::answer(&c, &HashMap::from([("vm".parse().unwrap(), members)]), q, system::route).unwrap();
     assert_eq!(a.action == Action::Allow, !got.is_empty(), "{ns} to {addr}:{port}: got {got:?}, predicted {a:?}");
     if let Some((_, seen)) = got.split_once(' ') {
@@ -120,6 +127,7 @@ fn load(v: &Value, live: &Live) {
     let mut p = Command::new("nft").args(["-f", "-"]).stdin(Stdio::piped()).spawn().unwrap();
     p.stdin.take().unwrap().write_all(rules.as_bytes()).unwrap();
     assert!(p.wait().unwrap().success(), "nft rejected:\n{rules}");
+    *CLASSES.lock().unwrap() = Arc::new(Classes::new(&c));
     run("conntrack -F 2>/dev/null");
     LOADED.set(Some(c));
 }
@@ -154,19 +162,12 @@ fn base() -> Value {
 }
 
 /// The sessions a rule logs, with their translation and size.
-fn traffic_log() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("logs.db");
-    let config: Config = serde_json::from_value(base()).unwrap();
-    let mut names = Some(Names::new(&config));
-    logs::collect(&path, Default::default(), move || names.take()).unwrap();
-    sleep(Duration::from_millis(500));
-
+fn traffic_log(path: &Path) {
     assert_eq!(get("client", "198.51.100.2", 80), "server 198.51.100.1");
     assert_eq!(get("client", "198.51.100.2", 81), "");
     assert_eq!(get("server", "198.51.100.1", 8080), "web 198.51.100.2", "a rule without logging");
     run("conntrack -F 2>/dev/null");
-    let find = |f: &Filter| logs::search(&path, f).unwrap();
+    let find = |f: &Filter| logs::search(path, f).unwrap();
     let done = (0..50).any(|_| {
         sleep(Duration::from_millis(100));
         find(&Filter::default()).iter().any(|s| s.action == "allow" && !s.open)
@@ -184,10 +185,124 @@ fn traffic_log() {
     assert!(all.iter().all(|s| s.destination_port != 8080), "{all:?}");
 }
 
+/// Sends a message from the client to a server that returns everything, and
+/// tells how that went.
+const TALK: &str = r#"
+import socket, ssl, sys, time
+kind, host, addr, port = sys.argv[1:]
+def hello(name):
+    out = ssl.MemoryBIO()
+    c = ssl.create_default_context().wrap_bio(ssl.MemoryBIO(), out, server_hostname=name)
+    try: c.do_handshake()
+    except ssl.SSLWantReadError: return out.read()
+text = {"tls": lambda: hello(host), "http": lambda: f"GET / HTTP/1.1\r\nHost: {host}\r\n\r\n".encode(),
+    "ssh": lambda: b"SSH-2.0-test\r\n", "junk": lambda: b"something else entirely"}[kind]()
+udp = port == "53"
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM if udp else socket.SOCK_STREAM)
+s.settimeout(1.5)
+try:
+    s.connect((addr, int(port)))
+    s.setsockopt(socket.SOL_TCP, socket.TCP_NODELAY, 1) if not udp else None
+    # In two pieces, which phoenixd has to put together.
+    s.sendall(text[:len(text) // 2]) if not udp else None
+    time.sleep(0.05)
+    s.sendall(text[len(text) // 2:] if not udp else text)
+    got = b""
+    while len(got) < len(text): got += s.recv(9999) or sys.exit("closed")
+    s.sendall(b"more"); print("passes" if s.recv(9) == b"more" else "?")
+except TimeoutError: print("silence")
+except OSError: print("refused")
+"#;
+
+fn talk(kind: &str, host: &str, port: u16) -> String {
+    let args = ["netns", "exec", "client", "python3", "-I", "-c", TALK, kind, host, "198.51.100.2", &port.to_string()];
+    let out = Command::new("ip").args(args).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8(out.stdout).unwrap().trim().into()
+}
+
+fn applications(net: &mut Net, path: &Path, log: AppLog) {
+    for listen in ["TCP-LISTEN:443,fork,reuseaddr", "UDP-LISTEN:53,fork,reuseaddr"] {
+        net.0.push(Command::new("ip").args(["netns", "exec", "server", "socat", listen, "PIPE"]).spawn().unwrap());
+    }
+    std::thread::spawn(move || apps::run(&CLASSES, Box::new(move |id, f| log.add(id, f.protocol, f.host.as_deref()))));
+    sleep(Duration::from_millis(500));
+
+    let any = json!(["any"]);
+    let rule = |id: &str, apps: Value, categories: Value, action: &str| {
+        json!({"id": id, "name": id, "from": ["lan"], "to": ["wan"], "source": any, "destination": any, "services": any,
+            "apps": apps, "categories": categories, "action": action, "log": true})
+    };
+    let mut c = base();
+    c["url_categories"] = json!([{"id": "work", "name": "Work", "domains": ["example.com"]}]);
+    c["policy"] = json!([
+        rule("no_tube", json!(["youtube"]), any.clone(), "deny"),
+        rule("no_games", any.clone(), json!(["games"]), "reject"),
+        rule("work", json!(["ssl", "http"]), json!(["work"]), "allow"),
+        rule("tube_by_http", json!(["http"]), json!(["streaming"]), "allow"),
+        rule("admin", json!(["ssh"]), any.clone(), "allow"),
+    ]);
+    sleep(Duration::from_secs(1));
+    let before = logs::search(path, &Filter::default()).unwrap()[0].id;
+    load(&c, &Live::default());
+    LOADED.set(None);
+    let port = 443;
+    for (kind, host, want) in [
+        ("tls", "www.example.com", "passes"),
+        ("http", "example.com", "passes"),
+        ("tls", "www.youtube.com", "refused"),
+        ("http", "www.youtube.com", "refused"),
+        ("http", "www.netflix.com", "passes"),
+        ("tls", "www.netflix.com", "refused"),
+        ("tls", "store.steampowered.com", "refused"),
+        ("ssh", "", "passes"),
+        ("junk", "", "refused"),
+    ] {
+        assert_eq!(talk(kind, host, port), want, "{kind} {host}");
+    }
+    assert_eq!(talk("junk", "", 53), "refused", "UDP");
+    let hits = system::hits().unwrap();
+    let count = |n: &str| hits[&format!("rule_{n}")];
+    assert_eq!((count("work"), count("no_tube"), count("no_games"), count("tube_by_http"), count("admin")), (2, 2, 1, 1, 1));
+    assert_eq!(hits["default_deny"], 3);
+
+    // The log knows what it was.
+    let find = |f: &Filter| logs::search(path, f).unwrap().into_iter().filter(|s| s.id > before).collect::<Vec<_>>();
+    let of_tube = Filter { host: Some("youtube.com".into()), ..Filter::default() };
+    let done = (0..50).any(|_| {
+        sleep(Duration::from_millis(100));
+        find(&of_tube).len() == 2 && find(&Filter { rule: Some("admin".into()), ..Filter::default() }).len() == 1
+    });
+    let all = find(&Filter::default());
+    assert!(done, "{all:?}");
+    assert!(find(&of_tube).iter().all(|s| s.action == "deny" && s.from == "lan" && s.to == "wan" && s.source.to_string() == "10.1.0.2"));
+    assert!(find(&Filter { app: Some("ssh".into()), ..Filter::default() }).iter().all(|s| s.action == "allow"));
+    assert_eq!(all.len(), 10, "one line for each session: {all:?}");
+
+    // A new commit counts for the next session, and open ones stay.
+    c["policy"][0]["disabled"] = json!(true);
+    c["policy"][3]["apps"] = json!(["ssl"]);
+    load(&c, &Live::default());
+    LOADED.set(None);
+    assert_eq!(talk("tls", "www.youtube.com", port), "passes");
+    assert_eq!(talk("http", "www.netflix.com", port), "refused");
+
+    // Looking at everything changes nothing but the log.
+    let mut c = base();
+    c["app_id"] = json!({"all": true});
+    c["policy"] = json!([rule("all", any.clone(), any.clone(), "allow")]);
+    load(&c, &Live::default());
+    LOADED.set(None);
+    assert_eq!(talk("junk", "", port), "passes");
+    assert_eq!(talk("junk", "", 53), "passes");
+    assert!(ping("client", "198.51.100.2"));
+    assert_eq!(get("client", "198.51.100.2", 80), "server 198.51.100.1", "the server speaks first and the client says nothing");
+}
+
 #[test]
 #[ignore = "needs root, run tests/run.sh"]
 fn packets() {
-    let _net = Net::new();
+    let mut net = Net::new();
     let (none, server) = (Live::default(), "198.51.100.2");
 
     load(&base(), &none);
@@ -201,7 +316,12 @@ fn packets() {
     assert!(ping("client", "10.1.0.1"), "ping is allowed on lan");
     assert!(!ping("web", "10.2.0.1"), "ping is not allowed on dmz");
 
-    traffic_log();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("logs.db");
+    let mut names = Some(Names::new(&serde_json::from_value(base()).unwrap()));
+    let log = logs::collect(&path, Default::default(), move || names.take()).unwrap();
+    sleep(Duration::from_millis(500));
+    traffic_log(&path);
 
     // Objects bound to a MAC follow their set, without a commit.
     let mut c = base();
@@ -260,4 +380,6 @@ fn packets() {
     live.missing.insert("gone0".parse().unwrap());
     load(&c, &live);
     assert_eq!(get("client", server, 80), "server 198.51.100.1", "missing adapter");
+
+    applications(&mut net, &path, log);
 }

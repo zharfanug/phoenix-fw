@@ -3,6 +3,7 @@
 pub mod access;
 pub mod accounts;
 pub mod api;
+pub mod apps;
 pub mod capture;
 pub mod devices;
 pub mod diff;
@@ -14,6 +15,7 @@ pub mod leases;
 pub mod logs;
 pub mod lookup;
 pub mod model;
+pub mod netlink;
 pub mod nft;
 pub mod ospf;
 pub mod pair;

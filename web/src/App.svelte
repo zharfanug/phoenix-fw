@@ -113,7 +113,7 @@
         {:else if page === "releases"}<Releases />
         {:else if page === "admins"}<Admins />
         {:else if page === "audit"}<Audit />
-        {:else if page === "dns" || page === "portal" || page === "device" || page === "syslog"}<Form {page} />
+        {:else if page === "dns" || page === "app_id" || page === "portal" || page === "device" || page === "syslog"}<Form {page} />
         {:else if page === "ha"}<Form {page} /><Pair />
         {:else if page === "ospf"}<Form {page} />{#if session.me.rights.superuser}<OspfPassword />{/if}
         {:else if page === "ldap"}<Form {page} />{#if session.me.rights.superuser}<Directory />{/if}

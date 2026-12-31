@@ -1,0 +1,174 @@
+# Protocols: id | name
+ssl | TLS
+http | HTTP
+http_proxy | HTTP proxy
+quic | QUIC
+dns | DNS
+ssh | SSH
+telnet | Telnet
+ftp | FTP
+smtp | SMTP
+imap | IMAP
+pop3 | POP3
+rdp | Remote Desktop (RDP)
+vnc | VNC
+smb | Windows file sharing (SMB)
+ldap | LDAP
+kerberos | Kerberos
+mssql | Microsoft SQL Server
+mysql | MySQL
+postgresql | PostgreSQL
+redis | Redis
+mqtt | MQTT
+amqp | AMQP
+rsync | rsync
+sip | SIP
+rtsp | RTSP
+rtmp | RTMP
+stun | STUN
+dtls | DTLS
+ntp | NTP
+snmp | SNMP
+syslog | Syslog
+tftp | TFTP
+ike | IPsec (IKE)
+wireguard | WireGuard
+openvpn | OpenVPN
+bittorrent | BitTorrent
+ping | Ping
+icmp | Other ICMP
+other_ip | Other IP protocols
+unknown_tcp | Unknown TCP
+unknown_udp | Unknown UDP
+
+# Services, known by the host name: id | name | category | domains
+youtube | YouTube | streaming | youtube.com youtu.be youtube-nocookie.com youtubei.googleapis.com youtube.googleapis.com googlevideo.com ytimg.com ggpht.com
+netflix | Netflix | streaming | netflix.com netflix.net nflxvideo.net nflximg.net nflximg.com nflxext.com nflxso.net
+twitch | Twitch | streaming | twitch.tv ttvnw.net jtvnw.net twitchcdn.net
+spotify | Spotify | streaming | spotify.com scdn.co spotifycdn.com spotify.link
+disney_plus | Disney+ | streaming | disneyplus.com disney-plus.net dssott.com bamgrid.com
+prime_video | Prime Video | streaming | primevideo.com aiv-cdn.net aiv-delivery.net amazonvideo.com
+hbo_max | HBO Max | streaming | hbomax.com max.com hbo.com
+apple_media | Apple Music and TV | streaming | music.apple.com tv.apple.com itunes.apple.com itunes.com
+deezer | Deezer | streaming | deezer.com dzcdn.net
+soundcloud | SoundCloud | streaming | soundcloud.com sndcdn.com
+vimeo | Vimeo | streaming | vimeo.com vimeocdn.com
+dailymotion | Dailymotion | streaming | dailymotion.com dmcdn.net
+bilibili | Bilibili | streaming | bilibili.com bilivideo.com hdslb.com bilibili.tv
+iqiyi | iQIYI | streaming | iqiyi.com iq.com qy.net
+vidio | Vidio | streaming | vidio.com
+facebook | Facebook | social_media | facebook.com facebook.net fb.com fb.me fbcdn.net fbsbx.com fb.watch
+instagram | Instagram | social_media | instagram.com cdninstagram.com ig.me
+threads | Threads | social_media | threads.net threads.com
+x | X (Twitter) | social_media | x.com twitter.com twimg.com t.co
+tiktok | TikTok | social_media | tiktok.com tiktokcdn.com tiktokcdn-us.com tiktokv.com tiktokv.us ttwstatic.com musical.ly byteoversea.com ibytedtos.com
+snapchat | Snapchat | social_media | snapchat.com sc-cdn.net snap-dev.net snapkit.com
+reddit | Reddit | social_media | reddit.com redd.it redditstatic.com redditmedia.com
+linkedin | LinkedIn | social_media | linkedin.com licdn.com lnkd.in
+pinterest | Pinterest | social_media | pinterest.com pinimg.com pin.it
+tumblr | Tumblr | social_media | tumblr.com
+bluesky | Bluesky | social_media | bsky.app bsky.social bsky.network
+vk | VK | social_media | vk.com vk.ru userapi.com vk-cdn.net
+weibo | Weibo | social_media | weibo.com weibo.cn sinaimg.cn
+whatsapp | WhatsApp | messaging | whatsapp.com whatsapp.net wa.me
+telegram | Telegram | messaging | telegram.org telegram.me t.me telegram.dog telesco.pe tdesktop.com
+signal | Signal | messaging | signal.org signal.group whispersystems.org signal.art
+discord | Discord | messaging | discord.com discord.gg discordapp.com discordapp.net discord.media
+messenger | Messenger | messaging | messenger.com m.me
+line | LINE | messaging | line.me line-apps.com line-scdn.net naver.jp
+wechat | WeChat | messaging | wechat.com weixin.qq.com wx.qq.com weixin.com
+viber | Viber | messaging | viber.com
+slack | Slack | collaboration | slack.com slack-edge.com slack-msgs.com slackb.com slack-files.com
+teams | Microsoft Teams | collaboration | teams.microsoft.com teams.live.com teams.cloud.microsoft skype.com lync.com
+zoom | Zoom | collaboration | zoom.us zoom.com zoomgov.com
+webex | Webex | collaboration | webex.com wbx2.com ciscospark.com
+google_meet | Google Meet | collaboration | meet.google.com meetings.googleapis.com
+atlassian | Atlassian | collaboration | atlassian.com atlassian.net atl-paas.net trello.com bitbucket.org jira.com
+notion | Notion | collaboration | notion.so notion.com notion.site
+figma | Figma | collaboration | figma.com
+canva | Canva | collaboration | canva.com
+miro | Miro | collaboration | miro.com
+gmail | Gmail | mail | gmail.com mail.google.com gmail.googleapis.com
+outlook | Outlook and Exchange Online | mail | outlook.com outlook.office.com outlook.office365.com outlook.live.com hotmail.com outlook.cloud.microsoft
+yahoo_mail | Yahoo Mail | mail | mail.yahoo.com ymail.com
+proton_mail | Proton Mail | mail | proton.me protonmail.com protonmail.ch
+google_drive | Google Drive and Docs | file_sharing | drive.google.com docs.google.com drive.googleapis.com drive.usercontent.google.com
+onedrive | OneDrive | file_sharing | onedrive.com onedrive.live.com 1drv.com 1drv.ms storage.live.com
+sharepoint | SharePoint | file_sharing | sharepoint.com sharepointonline.com
+dropbox | Dropbox | file_sharing | dropbox.com dropboxapi.com dropboxstatic.com dropboxusercontent.com db.tt
+box | Box | file_sharing | box.com boxcdn.net boxcloud.com box.net
+icloud | iCloud | file_sharing | icloud.com icloud-content.com me.com
+mega | MEGA | file_sharing | mega.nz mega.io mega.co.nz
+wetransfer | WeTransfer | file_sharing | wetransfer.com we.tl
+mediafire | MediaFire | file_sharing | mediafire.com
+chatgpt | ChatGPT | ai | chatgpt.com openai.com oaiusercontent.com oaistatic.com
+claude | Claude | ai | claude.ai claude.com anthropic.com
+gemini | Gemini | ai | gemini.google.com aistudio.google.com generativelanguage.googleapis.com
+copilot | Microsoft Copilot | ai | copilot.microsoft.com copilot.cloud.microsoft
+perplexity | Perplexity | ai | perplexity.ai pplx.ai
+deepseek | DeepSeek | ai | deepseek.com
+grok | Grok | ai | grok.com x.ai
+hugging_face | Hugging Face | ai | huggingface.co hf.co
+github | GitHub | development | github.com githubusercontent.com githubassets.com github.io ghcr.io github.dev githubcopilot.com
+gitlab | GitLab | development | gitlab.com gitlab.io gitlab-static.net
+docker | Docker Hub | development | docker.com docker.io
+npm | npm | development | npmjs.com npmjs.org
+pypi | PyPI | development | pypi.org pythonhosted.org
+stack_overflow | Stack Overflow | development | stackoverflow.com stackexchange.com sstatic.net serverfault.com superuser.com
+steam | Steam | games | steampowered.com steamcommunity.com steamstatic.com steamcontent.com steamserver.net steamusercontent.com
+epic_games | Epic Games | games | epicgames.com epicgames.dev unrealengine.com fortnite.com
+playstation | PlayStation | games | playstation.com playstation.net sonyentertainmentnetwork.com
+xbox | Xbox | games | xbox.com xboxlive.com xboxservices.com
+nintendo | Nintendo | games | nintendo.com nintendo.net nintendowifi.net
+roblox | Roblox | games | roblox.com rbxcdn.com
+riot_games | Riot Games | games | riotgames.com riotcdn.net leagueoflegends.com playvalorant.com
+blizzard | Battle.net | games | battle.net blizzard.com blz-contentstack.com
+ea | EA | games | ea.com origin.com
+minecraft | Minecraft | games | minecraft.net mojang.com minecraftservices.com
+garena | Garena | games | garena.com garenanow.com
+mobile_legends | Mobile Legends | games | mobilelegends.com moonton.com
+anydesk | AnyDesk | remote_access | anydesk.com
+teamviewer | TeamViewer | remote_access | teamviewer.com
+rustdesk | RustDesk | remote_access | rustdesk.com
+chrome_remote_desktop | Chrome Remote Desktop | remote_access | remotedesktop.google.com remotedesktop-pa.googleapis.com
+logmein | LogMeIn and GoTo | remote_access | logmein.com logmeininc.com gotomypc.com goto.com
+splashtop | Splashtop | remote_access | splashtop.com splashtop.eu
+tailscale | Tailscale | vpn_and_proxy | tailscale.com tailscale.io ts.net
+zerotier | ZeroTier | vpn_and_proxy | zerotier.com
+nordvpn | NordVPN | vpn_and_proxy | nordvpn.com nordcdn.com
+expressvpn | ExpressVPN | vpn_and_proxy | expressvpn.com
+surfshark | Surfshark | vpn_and_proxy | surfshark.com
+proton_vpn | Proton VPN | vpn_and_proxy | protonvpn.com protonvpn.ch vpn-api.proton.me
+tor | Tor | vpn_and_proxy | torproject.org
+cloudflare_warp | Cloudflare WARP | vpn_and_proxy | cloudflareclient.com
+psiphon | Psiphon | vpn_and_proxy | psiphon.ca psiphon3.com
+encrypted_client_hello | Hidden host name (Cloudflare ECH) | vpn_and_proxy | cloudflare-ech.com
+dns_over_https | DNS over HTTPS | encrypted_dns | dns.google cloudflare-dns.com one.one.one.one dns.quad9.net dns9.quad9.net dns10.quad9.net dns11.quad9.net doh.opendns.com dns.adguard.com dns.adguard-dns.com nextdns.io dns.nextdns.io doh.cleanbrowsing.org mozilla.cloudflare-dns.com chrome.cloudflare-dns.com dns.alidns.com doh.pub
+google | Google, other | business | google.com google.co.id googleapis.com gstatic.com googleusercontent.com google.co.uk google.de google.fr goo.gl withgoogle.com
+microsoft | Microsoft, other | business | microsoft.com microsoftonline.com office.com office.net office365.com live.com msftauth.net msauth.net cloud.microsoft msn.com bing.com
+apple | Apple, other | business | apple.com cdn-apple.com mzstatic.com aaplimg.com
+amazon | Amazon | shopping | amazon.com amazon.co.uk amazon.de media-amazon.com ssl-images-amazon.com
+ebay | eBay | shopping | ebay.com ebaystatic.com ebayimg.com
+aliexpress | AliExpress | shopping | aliexpress.com alicdn.com
+shopee | Shopee | shopping | shopee.com shopee.co.id shopeemobile.com shopee.sg
+tokopedia | Tokopedia | shopping | tokopedia.com tokopedia.net
+lazada | Lazada | shopping | lazada.com lazada.co.id slatic.net
+paypal | PayPal | finance | paypal.com paypalobjects.com
+stripe | Stripe | finance | stripe.com stripe.network
+binance | Binance | finance | binance.com bnbstatic.com
+coinbase | Coinbase | finance | coinbase.com
+wikipedia | Wikipedia | reference | wikipedia.org wikimedia.org wiktionary.org wikidata.org
+windows_update | Windows Update | updates | windowsupdate.com update.microsoft.com delivery.mp.microsoft.com download.windowsupdate.com
+apple_update | Apple Software Update | updates | swcdn.apple.com swscan.apple.com gdmf.apple.com updates.cdn-apple.com mesu.apple.com
+linux_updates | Linux updates | updates | archive.ubuntu.com security.ubuntu.com ports.ubuntu.com deb.debian.org security.debian.org mirrors.fedoraproject.org cache.nixos.org cdn.redhat.com dl-cdn.alpinelinux.org
+google_ads | Google Ads | ads_and_tracking | doubleclick.net googlesyndication.com googleadservices.com google-analytics.com googletagmanager.com googletagservices.com adservice.google.com
+meta_tracking | Meta tracking | ads_and_tracking | connect.facebook.net
+criteo | Criteo | ads_and_tracking | criteo.com criteo.net
+taboola | Taboola and Outbrain | ads_and_tracking | taboola.com taboolasyndication.com outbrain.com outbrainimg.com
+adnxs | Xandr | ads_and_tracking | adnxs.com
+hotjar | Hotjar | ads_and_tracking | hotjar.com hotjar.io
+speedtest | Speedtest | testing | speedtest.net ooklaserver.net fast.com
+aws | Amazon Web Services | cloud_hosting | amazonaws.com aws.amazon.com awsstatic.com cloudfront.net
+azure | Microsoft Azure | cloud_hosting | azure.com windows.net azureedge.net azurewebsites.net azurefd.net trafficmanager.net
+google_cloud | Google Cloud | cloud_hosting | cloud.google.com run.app appspot.com storage.googleapis.com
+cloudflare | Cloudflare | cloud_hosting | cloudflare.com cloudflareinsights.com workers.dev pages.dev

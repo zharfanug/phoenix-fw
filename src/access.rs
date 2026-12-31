@@ -75,19 +75,21 @@ pub fn changed(a: &Config, b: &Config) -> BTreeSet<Area> {
         address_groups,
         services,
         service_groups,
+        url_categories,
+        app_id,
         policy,
         nat,
         dhcp,
         dns,
     } = a;
-    let objects =
-        (addresses, address_groups, services, service_groups) == (&b.addresses, &b.address_groups, &b.services, &b.service_groups);
+    let objects = (addresses, address_groups, services, service_groups, url_categories)
+        == (&b.addresses, &b.address_groups, &b.services, &b.service_groups, &b.url_categories);
     let network = (zones, interfaces, tunnels, peers, routes, ospf, ospf_interfaces, portal, dhcp, dns)
         == (&b.zones, &b.interfaces, &b.tunnels, &b.peers, &b.routes, &b.ospf, &b.ospf_interfaces, &b.portal, &b.dhcp, &b.dns);
     let device = (hostname, ntp, roles, require_codes, ldap, ldap_groups, syslog, ha)
         == (&b.hostname, &b.ntp, &b.roles, &b.require_codes, &b.ldap, &b.ldap_groups, &b.syslog, &b.ha);
     [
-        (Area::Policy, *policy == b.policy),
+        (Area::Policy, (policy, app_id) == (&b.policy, &b.app_id)),
         (Area::Nat, *nat == b.nat),
         (Area::Objects, objects),
         (Area::Network, network),

@@ -58,6 +58,10 @@ pub struct Config {
     #[serde(default)]
     pub service_groups: Vec<Group>,
     #[serde(default)]
+    pub url_categories: Vec<UrlCategory>,
+    #[serde(default)]
+    pub app_id: AppId,
+    #[serde(default)]
     pub policy: Vec<Rule>,
     #[serde(default)]
     pub nat: Vec<NatRule>,
@@ -90,6 +94,8 @@ impl Config {
             address_groups: vec![],
             services: vec![],
             service_groups: vec![],
+            url_categories: vec![],
+            app_id: AppId::default(),
             policy: vec![],
             nat: vec![],
             dhcp: vec![],
@@ -487,14 +493,18 @@ pub enum Protocol {
 }
 
 /// What a rule field matches, written as `["any"]` or a list of ids.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "Vec<String>", into = "Vec<String>")]
 pub enum Match {
+    #[default]
     Any,
     Only(Vec<Id>),
 }
 
 impl Match {
+    pub fn is_any(&self) -> bool {
+        *self == Match::Any
+    }
     pub fn ids(&self) -> &[Id] {
         match self {
             Match::Any => &[],
@@ -543,11 +553,41 @@ pub struct Rule {
     pub source: Match,
     pub destination: Match,
     pub services: Match,
+    /// Protocols and services of [`crate::apps::CATALOG`].
+    #[serde(default, skip_serializing_if = "Match::is_any")]
+    pub apps: Match,
+    /// Own categories and those of the catalog.
+    #[serde(default, skip_serializing_if = "Match::is_any")]
+    pub categories: Match,
     pub action: Action,
     #[serde(default)]
     pub log: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub comment: String,
+}
+
+impl Rule {
+    /// Whether it needs to know the application.
+    pub fn looks_inside(&self) -> bool {
+        !self.apps.is_any() || !self.categories.is_any()
+    }
+}
+
+/// Hosts that rules can name together. Everything below a domain belongs to it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UrlCategory {
+    pub id: Id,
+    pub name: Name,
+    pub domains: Vec<Domain>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct AppId {
+    /// Look at every allowed session, not only where a rule asks, so the
+    /// traffic log knows its application.
+    pub all: bool,
 }
 
 /// Matches addresses as they are before translation.

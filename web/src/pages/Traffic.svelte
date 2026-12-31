@@ -12,6 +12,8 @@
     from: string;
     to: string;
     protocol: string;
+    app: string | null;
+    host: string | null;
     source: string;
     source_port: number;
     destination: string;
@@ -24,7 +26,7 @@
     received: number;
   }
   const PAGE = 100;
-  const empty = { source: "", destination: "", port: "", protocol: "", action: "", rule: "", from: "", to: "", since: "", until: "" };
+  const empty = { source: "", destination: "", port: "", protocol: "", app: "", host: "", action: "", rule: "", from: "", to: "", since: "", until: "" };
   let filter = $state({ ...empty });
   /** The filter in use. It changes only with the Search button. */
   let active = $state.raw({ ...empty });
@@ -74,6 +76,7 @@
     return `${i && n < 10 ? n.toFixed(1) : Math.round(n)} ${["B", "KiB", "MiB", "GiB", "TiB"][i]}`;
   };
   const length = (e: Entry) => (e.open ? "open" : e.end === null ? "?" : `${e.end - e.start} s`);
+  const appName = (id: string) => session.catalog.apps.find((a) => a.id === id)?.name ?? id;
   const nat = (ip: string | null, port: number | null) => (ip ? `→ ${ip}${port ? `:${port}` : ""}` : "");
 </script>
 
@@ -89,6 +92,10 @@
   <label>Destination <input bind:value={filter.destination} placeholder="192.0.2.1" /></label>
   <label>Port <input type="number" min="0" max="65535" bind:value={filter.port} /></label>
   <label>Protocol <input bind:value={filter.protocol} placeholder="tcp" size="5" /></label>
+  <label>Application
+    <select bind:value={filter.app}><option value="">any</option>{#each session.catalog.apps as a (a.id)}<option value={a.id}>{a.name}</option>{/each}</select>
+  </label>
+  <label>Host name <input bind:value={filter.host} placeholder="example.com" size="14" /></label>
   <label>Action
     <select bind:value={filter.action}>{#each ["", "allow", "deny", "reject"] as a (a)}<option value={a}>{a || "any"}</option>{/each}</select>
   </label>
@@ -106,7 +113,7 @@
   {#if list.length}
     <table>
       <thead>
-        <tr><th>Start</th><th>Length</th><th>From</th><th>Source</th><th>To</th><th>Destination</th><th>Service</th><th>Action</th><th>Rule</th><th>Sent</th><th>Received</th></tr>
+        <tr><th>Start</th><th>Length</th><th>From</th><th>Source</th><th>To</th><th>Destination</th><th>Service</th><th>Application</th><th>Action</th><th>Rule</th><th>Sent</th><th>Received</th></tr>
       </thead>
       <tbody>
         {#each list as e (e.id)}
@@ -118,6 +125,7 @@
             <td>{e.to}</td>
             <td><button class="link" title="Show only this destination" onclick={() => only({ destination: e.destination })}>{e.destination}</button> <span class="dim">{nat(e.nat_destination, e.nat_destination_port)}</span></td>
             <td>{e.protocol}{e.destination_port ? `/${e.destination_port}` : ""}</td>
+            <td>{#if e.app}<button class="link" title="Show only this application" onclick={() => only({ app: e.app! })}>{appName(e.app)}</button>{/if} <span class="dim">{e.host ?? ""}</span></td>
             <td class={e.action}>{e.action}</td>
             <td><button class="link" title="Show only this rule" onclick={() => only({ rule: e.rule })}>{e.rule}</button></td>
             <td title={e.open ? "Known when the session ends" : ""}>{e.open ? "–" : size(e.sent)}</td>
