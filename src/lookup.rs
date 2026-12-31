@@ -71,13 +71,16 @@ pub struct Nat {
 struct Lookup<'a> {
     c: &'a Config,
     members: &'a HashMap<Id, BTreeSet<Ipv4Addr>>,
+    lists: &'a HashMap<Id, Vec<Range>>,
     q: Question,
 }
 
-/// `members` are the current addresses of MAC objects.
+/// `members` are the current addresses of MAC objects, `lists` the content of
+/// lists from the web.
 pub fn answer(
     c: &Config,
     members: &HashMap<Id, BTreeSet<Ipv4Addr>>,
+    lists: &HashMap<Id, Vec<Range>>,
     q: Question,
     route: impl Fn(Ipv4Addr) -> Result<Hop, String>,
 ) -> Result<Answer, String> {
@@ -86,7 +89,7 @@ pub fn answer(
         (Protocol::Tcp | Protocol::Udp, None | Some(0)) => return Err("a port is needed".into()),
         _ => {}
     }
-    let l = Lookup { c, members, q };
+    let l = Lookup { c, members, lists, q };
     // Packets are only accepted where their source is routed to.
     let input = route(l.q.source)?;
     if input.local {
@@ -166,9 +169,10 @@ impl Lookup<'_> {
     fn address(&self, m: &Match, ip: Ipv4Addr) -> bool {
         let Match::Only(ids) = m else { return true };
         let ids = expand(ids, &self.c.address_groups);
-        self.c.addresses.iter().filter(|a| ids.contains(&a.id)).any(|a| match a.value {
+        self.c.addresses.iter().filter(|a| ids.contains(&a.id)).any(|a| match &a.value {
             AddressValue::Network(r) | AddressValue::Range(r) => r.contains(ip),
             AddressValue::Mac(_) => self.members.get(&a.id).is_some_and(|m| m.contains(&ip)),
+            AddressValue::List(_) => self.lists.get(&a.id).is_some_and(|l| l.iter().any(|r| r.contains(ip))),
         })
     }
 
@@ -243,7 +247,7 @@ mod tests {
             Ok(Hop { interface: if ip == own { "lo".into() } else { interface.into() }, local: ip == own, own: Some(own) })
         };
         let q = Question { source: source.parse().unwrap(), destination: destination.parse().unwrap(), protocol, port, app: None };
-        answer(&serde_json::from_value(config()).unwrap(), &members, q, route)
+        answer(&serde_json::from_value(config()).unwrap(), &members, &HashMap::new(), q, route)
     }
 
     #[test]
@@ -268,7 +272,7 @@ mod tests {
                 port: Some(port),
                 app,
             };
-            answer(&c, &HashMap::new(), q, route).map(|a| a.action)
+            answer(&c, &HashMap::new(), &HashMap::new(), q, route).map(|a| a.action)
         };
         assert_eq!(ask(80, Some("m.youtube.com")), Ok(Action::Deny));
         assert_eq!(ask(80, Some("example.com")), Ok(Action::Allow));

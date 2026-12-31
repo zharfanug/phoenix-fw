@@ -11,6 +11,7 @@
   import Capture from "./pages/Capture.svelte";
   import Commit from "./pages/Commit.svelte";
   import Form from "./pages/Form.svelte";
+  import Lists from "./pages/Lists.svelte";
   import Mail from "./pages/Mail.svelte";
   import Health from "./pages/Health.svelte";
   import Keys from "./pages/Keys.svelte";
@@ -108,6 +109,7 @@
         {#if page === "traffic"}<Traffic />
         {:else if page === "requests"}<Requests />
         {:else if page === "blocked"}<Blocked />
+        {:else if page === "lists"}<Lists />
         {:else if page === "leases"}<Leases />
         {:else if page === "vpn"}<Vpn />
         {:else if page === "devices"}<Devices />

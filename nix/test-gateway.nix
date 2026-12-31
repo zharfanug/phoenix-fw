@@ -36,6 +36,7 @@
         virtualHosts.default = {
           listen = [ { addr = "0.0.0.0"; port = 80; } { addr = "0.0.0.0"; port = 81; } ];
           locations."/".return = "200 $remote_addr";
+          locations."/lists/".root = "/srv";
         };
       };
       services.postfix = {
@@ -71,7 +72,7 @@
     server.wait_for_unit("nginx.service")
 
     with subtest("first boot"):
-        first_login()
+        password = first_login()
         page = firewall.succeed("curl -sSkf https://127.0.0.1/")
         script = page.split('src="')[1].split('"')[0]
         firewall.succeed(f"curl -sSkf https://127.0.0.1{script} | grep -q Phoenix")
@@ -154,6 +155,36 @@
         received('"alert"', "phoenix-kea is not running")
         firewall.succeed("systemctl start phoenix-kea")
         received('"alert over"', "phoenix-kea is not running", timeout=60)
+
+    with subtest("address lists from the web"):
+        server.succeed("mkdir -p /srv/lists; echo '198.51.100.0/24 ; everyone here' > /srv/lists/bad")
+        def use_list(c):
+            c["addresses"].append({"id": "feed", "name": "Feed", "type": "list", "value": "http://198.51.100.2/lists/bad"})
+            c["policy"].insert(0, {"id": "feed", "name": "Feed", "from": ANY, "to": ANY, "source": ANY, "destination": ["feed"], "services": ANY, "action": "deny", "log": True})
+        commit(use_list)
+        client.wait_until_fails(fetch(80), timeout=30)
+        l = api("GET", "lists")[0][0]
+        assert (l["name"], l["entries"], l["error"]) == ("Feed", 1, None) and l["updated"] > 0, l
+        asked = {"source": "10.1.0.50", "destination": "198.51.100.2", "protocol": "tcp", "port": 80}
+        answer = api("GET", "policy-test?" + "&".join(f"{k}={v}" for k, v in asked.items()))[0]
+        assert answer["action"] == "deny", answer
+        server.succeed("echo 'no such list' > /srv/lists/bad")
+        api("POST", "lists/feed/fetch", {})
+        l = api("GET", "lists")[0][0]
+        assert l["entries"] == 1 and "no IPv4 addresses" in l["error"], l
+        client.fail(fetch(80))
+        firewall.succeed("systemctl restart phoenixd")
+        firewall.wait_for_open_port(443)
+        client.fail(fetch(80))
+        api("POST", "login", {"user": "admin", "password": password})
+        server.succeed("echo 203.0.113.7 > /srv/lists/bad")
+        api("POST", "lists/feed/fetch", {})
+        client.wait_until_succeeds(fetch(80), timeout=10)
+        def without(c):
+            c["policy"].pop(0)
+            c["addresses"] = [a for a in c["addresses"] if a["id"] != "feed"]
+        commit(without)
+        firewall.wait_until_fails("ls /var/lib/phoenix/lists/feed", timeout=10)
 
     with subtest("alerts by email"):
         api("POST", "email/test", {})

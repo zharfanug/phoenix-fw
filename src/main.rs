@@ -11,6 +11,7 @@ use phoenixd::{
     first_boot::{Password, Settings},
     guard,
     health::{self, Alerts, Reading},
+    lists,
     logs::{self, Names},
     mail::Mailer,
     model::Config,
@@ -112,6 +113,7 @@ async fn serve() -> Res {
         data: data.into(),
         syslog,
         mailer: Mailer::default(),
+        lists: Mutex::default(),
         alerts: Alerts::default().into(),
         pair: Mutex::default(),
     });
@@ -142,6 +144,8 @@ async fn serve() -> Res {
     std::thread::spawn(move || follow_vpn(&timer));
     let timer = app.clone();
     std::thread::spawn(move || follow_attackers(&timer));
+    let timer = app.clone();
+    std::thread::spawn(move || follow_lists(&timer));
 
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let tls = tls(&data.join("tls-cert.pem"), &data.join("tls-key.pem")).await?;
@@ -330,6 +334,29 @@ fn follow_attackers(app: &App<System>) {
     }
 }
 
+/// Fetches address lists from the web.
+fn follow_lists(app: &App<System>) {
+    let dir = Path::new(lists::DIR);
+    loop {
+        std::thread::sleep(Duration::from_secs(2));
+        let c = {
+            let mut store = lock(&app.store);
+            let Ok(c) = store.running() else { continue };
+            // The other firewall of a pair sends them.
+            if !store.system().active() {
+                continue;
+            }
+            c
+        };
+        lists::clean(&c, dir);
+        let due = lists::due(&c, dir, &mut lock(&app.lists), now());
+        if let Some((id, url)) = due {
+            let result = lists::fetch(dir, &id, &url);
+            lock(&app.lists).insert(id, result);
+        }
+    }
+}
+
 /// Keeps the way to peers with a changing address.
 fn follow_vpn(app: &App<System>) {
     let mut last = None;
@@ -355,6 +382,9 @@ fn look(app: &App<System>, c: &Config, active: bool, error: Option<&str>) {
     troubles.extend(proxy::troubles(c, active, &proxy::acme_store(), now()));
     // Without the details, which may change each time.
     troubles.extend(error.and_then(|e| Some(e.split_once(':')?.0.to_string())));
+    if active {
+        troubles.extend(lists::troubles(c, lists::DIR.as_ref(), &lock(&app.lists), now()));
+    }
     if app.mailer.error().is_some() {
         troubles.insert("alerts cannot be sent by email".into());
     }

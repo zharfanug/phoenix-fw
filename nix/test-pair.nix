@@ -51,7 +51,7 @@ in
       };
       networking.firewall.enable = false;
       environment.systemPackages = [ pkgs.wireguard-tools pkgs.openssl ];
-      services.caddy = { enable = true; virtualHosts."http://:8080".extraConfig = "respond hello"; };
+      services.caddy = { enable = true; virtualHosts."http://:8080".extraConfig = "respond hello"; virtualHosts."http://:8081".extraConfig = "respond 203.0.113.50"; };
       services.frr.ospfd.enable = true;
       services.frr.config = ''
         interface eth1
@@ -177,6 +177,7 @@ in
         c["tunnels"] = [{"name": "wg0", "zone": "vpn", "address": "10.8.0.1/24", "port": 51820}]
         c["ospf_interfaces"] = [{"interface": "eth2", "area": "0.0.0.0", "dead_seconds": 4}]
         c["peers"] = [{"id": "server", "name": "Server", "tunnel": "wg0", "public_key": server_key, "networks": ["10.8.0.2/32"]}]
+        c["addresses"] = [{"id": "feed", "name": "Feed", "type": "list", "value": "http://198.51.100.2:8081/feed"}]
         c["routes"] = [{"destination": "203.0.113.0/24", "gateway": "198.51.100.254"}]
         c["dhcp"] = [{"interface": "eth1", "ranges": ["10.1.0.100-10.1.0.150"], "domain": "lan.example.com", "register_names": True}]
         c["policy"] = [{"id": "all", "name": "All", "from": ["lan"], "to": ["wan", "vpn"], "source": ANY, "destination": ANY, "services": ANY, "action": "allow", "log": True}]
@@ -237,6 +238,8 @@ in
         fw2.wait_until_succeeds("nft list set ip phoenix blocked | grep 203.0.113.9", timeout=5)
         assert ask(fw1, "GET", "blocked") == ask(fw2, "GET", "blocked") != []
         refused(fw2, "DELETE", "blocked/203.0.113.9", None, "standby")
+        fw2.wait_until_succeeds("nft list set ip phoenix dyn_feed | grep 203.0.113.50", timeout=20)
+        assert ask(fw1, "GET", "lists") == ask(fw2, "GET", "lists") and ask(fw2, "GET", "lists")[0]["entries"] == 1
         fw2.fail("systemctl is-active phoenix-traefik")
         serial = "sha256sum < /var/lib/phoenix-traefik/acme.json"
         fw2.wait_until_succeeds(f"test \"$({serial})\" = '{fw1.succeed(serial).strip()}'", timeout=10)

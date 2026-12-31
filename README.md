@@ -8,6 +8,7 @@ Status: early development, not ready for production.
 - Zones, address and service objects, security rules, NAT, static routes
 - DHCP and DNS servers, time synchronisation
 - Rules that follow a DHCP client by its MAC, DNS names for DHCP clients
+- Address lists from the web, such as lists of attackers or the networks of a country
 - Edit a candidate, compare, commit. A commit can undo itself unless confirmed
 - Every version is kept and can be loaded, downloaded and restored
 - Traffic log with search, session count per rule, policy test, packet capture
@@ -145,6 +146,17 @@ that use known weaknesses, and requests over 10 MB. While it does not run, the s
 answers 503.
 
 The rules are part of each release, and the firewall sends nothing to CrowdSec.
+
+## Address lists
+An address of the type "List from the web" holds what a web address publishes: one
+address, network or range per line; comments and further columns are ignored. Use it in
+rules like any other address. The firewall fetches it every hour, and keeps the last
+content while that fails. Monitor > Address lists shows the state and can fetch at once.
+
+- At most 100,000 entries. IPv6 and anything larger than a /8 is left out.
+- Until the first fetch the list is empty: a rule that denies it denies nothing.
+- A change counts for new sessions. Open ones go on.
+- Lists do not work for the access to sites and for Never block.
 
 ## OSPF
 Add interfaces and tunnels under Network > OSPF interfaces. They need a zone. Networks

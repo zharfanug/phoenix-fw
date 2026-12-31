@@ -97,10 +97,7 @@ pub fn spared(c: &Config) -> Vec<Range> {
     let own = c.interfaces.iter().flat_map(|i| [i.address, i.second_address]).flatten().map(|a| one(a.addr));
     let own = own.chain(c.tunnels.iter().map(|t| one(t.address.addr)));
     let ids = expand(&c.protection.never_block, &c.address_groups);
-    let listed = c.addresses.iter().filter(|a| ids.contains(&a.id)).filter_map(|a| match a.value {
-        AddressValue::Network(r) | AddressValue::Range(r) => Some(r),
-        AddressValue::Mac(_) => None,
-    });
+    let listed = c.addresses.iter().filter(|a| ids.contains(&a.id)).filter_map(|a| a.value.fixed());
     // Without a zone it is for management, where a wrong password must not lock
     // everyone out.
     let management = c.interfaces.iter().filter(|i| i.zone.is_none()).filter_map(|i| Some(i.address?.range()));

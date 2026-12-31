@@ -187,10 +187,7 @@ pub fn troubles(c: &Config, active: bool, store: &str, now: u64) -> Vec<String> 
 
 fn networks(c: &Config, ids: &[Id]) -> Vec<String> {
     let ids = expand(ids, &c.address_groups);
-    let ranges = c.addresses.iter().filter(|a| ids.contains(&a.id)).filter_map(|a| match a.value {
-        AddressValue::Network(r) | AddressValue::Range(r) => Some(r),
-        AddressValue::Mac(_) => None,
-    });
+    let ranges = c.addresses.iter().filter(|a| ids.contains(&a.id)).filter_map(|a| a.value.fixed());
     ranges.flat_map(cidrs).collect()
 }
 

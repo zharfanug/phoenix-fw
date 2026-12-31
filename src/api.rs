@@ -9,6 +9,7 @@ use crate::{
     directory, guard, ha,
     health::{self, Alerts, Reading},
     leases,
+    lists::{self, Attempts},
     logs::{self, Filter},
     lookup::{self, Question},
     mail::{self, Mailer},
@@ -61,6 +62,7 @@ pub struct App<A> {
     pub data: PathBuf,
     pub syslog: Arc<Forwarder>,
     pub mailer: Mailer,
+    pub lists: Mutex<Attempts>,
     pub alerts: Mutex<Alerts>,
     pub pair: Mutex<Pair>,
 }
@@ -305,6 +307,8 @@ pub fn router<A: Apply + Send + 'static>(app: Arc<App<A>>) -> Router {
         .route("/ospf/password", put(set_ospf_password::<A>))
         .route("/blocked", get(blocked::<A>).post(block::<A>))
         .route("/blocked/{address}", delete(unblock::<A>))
+        .route("/lists", get(address_lists::<A>))
+        .route("/lists/{id}/fetch", post(fetch_list::<A>))
         .route("/keys", get(keys::<A>).post(add_key::<A>))
         .route("/keys/{id}", delete(delete_key::<A>))
         .route("/hits", get(hits::<A>))
@@ -717,6 +721,30 @@ struct Key {
     key: String,
 }
 
+async fn address_lists<A: Apply + Send + 'static>(State(app): Ctx<A>, _: Admin) -> Reply {
+    blocking(&app, |app| {
+        let c = lock(&app.store).running()?;
+        ok(lists::status(&c, lists::DIR.as_ref(), &lock(&app.lists)))
+    })
+    .await
+}
+
+async fn fetch_list<A: Apply + Send + 'static>(State(app): Ctx<A>, admin: Admin, Path(id): Path<String>) -> Reply {
+    if !admin.rights.edit.contains(&access::Area::Objects) {
+        return Err(ApiError::forbidden("this needs the right to edit objects"));
+    }
+    blocking(&app, move |app| {
+        let c = lock(&app.store).running()?;
+        let all = lists::status(&c, lists::DIR.as_ref(), &Attempts::new());
+        let l = all.into_iter().find(|l| l.id.to_string() == id).ok_or(ApiError::new(StatusCode::NOT_FOUND, "there is no such list"))?;
+        admin.audit(app, "fetch address list", &l.name)?;
+        let result = lists::fetch(lists::DIR.as_ref(), &l.id, &l.url);
+        lock(&app.lists).insert(l.id, result);
+        ok(json!({}))
+    })
+    .await
+}
+
 async fn blocked<A: Apply + Send + 'static>(State(app): Ctx<A>, _: Admin) -> Reply {
     blocking(&app, |app| {
         let spared = guard::spared(&lock(&app.store).running()?);
@@ -984,7 +1012,13 @@ async fn policy_test<A: Apply + Send + 'static>(State(app): Ctx<A>, _: Admin, q:
         let leases = leases::read(leases::DIR.as_ref(), now()).unwrap_or_default();
         let app = known(&t, &config).map_err(refused)?;
         let question = Question { source: t.source, destination: t.destination, protocol: t.protocol, port: t.port, app };
-        let answer = lookup::answer(&config, &leases::members(&config, &leases), question, system::route);
+        let answer = lookup::answer(
+            &config,
+            &leases::members(&config, &leases),
+            &lists::read(&config, lists::DIR.as_ref()),
+            question,
+            system::route,
+        );
         ok(answer.map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?)
     })
     .await
@@ -1460,6 +1494,7 @@ mod tests {
             data: dir.path().into(),
             syslog: Arc::default(),
             mailer: Mailer::default(),
+            lists: Mutex::default(),
             alerts: Mutex::default(),
             pair: Mutex::default(),
         }));
@@ -1496,6 +1531,7 @@ mod tests {
             data: dir.path().into(),
             syslog: Arc::default(),
             mailer: Mailer::default(),
+            lists: Mutex::default(),
             alerts: Mutex::default(),
             pair: Mutex::default(),
         });
@@ -1569,6 +1605,7 @@ mod tests {
             data: dir.path().into(),
             syslog: Arc::default(),
             mailer: Mailer::default(),
+            lists: Mutex::default(),
             alerts: Mutex::default(),
             pair: Mutex::default(),
         });
@@ -1636,6 +1673,7 @@ mod tests {
             data: dir.path().into(),
             syslog: Arc::default(),
             mailer: Mailer::default(),
+            lists: Mutex::default(),
             alerts: Mutex::default(),
             pair: Mutex::default(),
         }));

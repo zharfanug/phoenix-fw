@@ -34,6 +34,8 @@ pub const SESSION_PORT: u16 = 3780;
 pub struct Live {
     /// Current addresses of MAC objects, by object id.
     pub members: HashMap<Id, BTreeSet<Ipv4Addr>>,
+    /// Content of lists from the web, by object id.
+    pub lists: HashMap<Id, Vec<Range>>,
     /// Sessions counted so far, by counter name. A commit keeps them.
     pub hits: HashMap<String, u64>,
     /// Attackers.
@@ -43,7 +45,7 @@ pub struct Live {
     pub missing: HashSet<Nic>,
 }
 
-/// Name of the nftables set that holds the addresses of a MAC object.
+/// Name of the nftables set that holds the addresses of a MAC object or a list.
 pub fn dynamic_set(id: &Id) -> String {
     format!("dyn_{id}")
 }
@@ -56,6 +58,10 @@ pub fn render(c: &Config, live: &Live) -> String {
     let classes = (c.app_id.all || c.policy.iter().any(|r| !r.disabled && r.looks_inside())).then(|| Classes::new(c));
     let r = Renderer { c, classes };
     for a in &c.addresses {
+        if matches!(a.value, AddressValue::List(_)) {
+            let now = live.lists.get(&a.id).map(|l| elements(&l.iter().copied().collect())).unwrap_or_default();
+            line(&mut o, format_args!("set {} {{ type ipv4_addr; flags interval;{now} }}", dynamic_set(&a.id)));
+        }
         if matches!(a.value, AddressValue::Mac(_)) {
             let now = live.members.get(&a.id).filter(|m| !m.is_empty());
             let now = now.map(|m| format!(" elements = {{ {} }};", join(m))).unwrap_or_default();
@@ -380,9 +386,9 @@ impl Renderer<'_> {
         let ids = expand(ids, &self.c.address_groups);
         let (mut fixed, mut out) = (Vec::new(), Vec::new());
         for a in self.c.addresses.iter().filter(|a| ids.contains(&a.id)) {
-            match a.value {
-                AddressValue::Network(r) | AddressValue::Range(r) => fixed.push(r),
-                AddressValue::Mac(_) => out.push(format!("ct original ip {key} @{} ", dynamic_set(&a.id))),
+            match &a.value {
+                AddressValue::Network(r) | AddressValue::Range(r) => fixed.push(*r),
+                AddressValue::Mac(_) | AddressValue::List(_) => out.push(format!("ct original ip {key} @{} ", dynamic_set(&a.id))),
             }
         }
         if !fixed.is_empty() {

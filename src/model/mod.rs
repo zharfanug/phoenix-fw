@@ -556,12 +556,24 @@ pub struct Address {
     pub tags: Vec<String>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum AddressValue {
     Network(Range),
     Range(Range),
     /// Follows the DHCP lease of this adapter.
     Mac(Mac),
+    /// Published by others, see [`crate::lists`].
+    List(ListUrl),
+}
+
+impl AddressValue {
+    /// The addresses, if they are part of the configuration.
+    pub fn fixed(&self) -> Option<Range> {
+        match self {
+            AddressValue::Network(r) | AddressValue::Range(r) => Some(*r),
+            AddressValue::Mac(_) | AddressValue::List(_) => None,
+        }
+    }
 }
 
 /// How an address is written: a type and one text value.
@@ -582,6 +594,7 @@ enum AddressType {
     Network,
     Range,
     Mac,
+    List,
 }
 
 impl TryFrom<AddressText> for Address {
@@ -597,6 +610,7 @@ impl TryFrom<AddressText> for Address {
             }
             AddressType::Range => AddressValue::Range(t.value.parse()?),
             AddressType::Mac => AddressValue::Mac(t.value.parse()?),
+            AddressType::List => AddressValue::List(t.value.parse()?),
         };
         Ok(Address { id: t.id, name: t.name, value, tags: t.tags })
     }
@@ -611,6 +625,7 @@ impl From<Address> for AddressText {
             }
             AddressValue::Range(r) => (AddressType::Range, r.to_string()),
             AddressValue::Mac(m) => (AddressType::Mac, m.to_string()),
+            AddressValue::List(u) => (AddressType::List, u.to_string()),
         };
         AddressText { id: a.id, name: a.name, r#type, value, tags: a.tags }
     }

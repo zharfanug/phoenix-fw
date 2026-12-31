@@ -82,6 +82,16 @@ checked_text!(
     }
 );
 checked_text!(
+    /// Where a list is published.
+    ListUrl,
+    "web address, such as https://example.com/list.txt",
+    |s| {
+        let Some(rest) = s.strip_prefix("http://").or_else(|| s.strip_prefix("https://")) else { return false };
+        let (host, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+        host.parse::<HostPort>().is_ok() && (path.is_empty() || chars(path, 1024, "/._~-?=&%+,:"))
+    }
+);
+checked_text!(
     /// Start of the path of a web address.
     UrlPath,
     "path, such as /app",

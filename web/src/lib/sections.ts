@@ -116,8 +116,8 @@ export const sections: Record<string, Section> = {
     fresh: { type: "network" },
     fields: [
       name,
-      { key: "type", label: "Type", type: "pick", options: () => [["network", "Host or network"], ["range", "Range"], ["mac", "DHCP client (MAC)"]] },
-      { key: "value", label: "Value", type: "text", required: true, hint: "10.0.0.5, 10.0.0.0/24, 10.0.0.5-10.0.0.9 or 00:50:56:01:02:03" },
+      { key: "type", label: "Type", type: "pick", options: () => [["network", "Host or network"], ["range", "Range"], ["mac", "DHCP client (MAC)"], ["list", "List from the web"]] },
+      { key: "value", label: "Value", type: "text", required: true, hint: "10.0.0.5, 10.0.0.0/24, 10.0.0.5-10.0.0.9, 00:50:56:01:02:03 or https://example.com/list.txt with one address or network per line" },
       { key: "tags", label: "Tags", type: "lines", hint: "One per line." },
     ],
   },
@@ -417,6 +417,7 @@ export const otherPages: Record<string, { tab: string; title: string; superuser?
   traffic: { tab: "Monitor", title: "Traffic" },
   requests: { tab: "Monitor", title: "Site requests" },
   blocked: { tab: "Monitor", title: "Blocked" },
+  lists: { tab: "Monitor", title: "Address lists" },
   leases: { tab: "Monitor", title: "DHCP leases" },
   vpn: { tab: "Monitor", title: "VPN" },
   devices: { tab: "Monitor", title: "VPN devices" },

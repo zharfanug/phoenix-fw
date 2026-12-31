@@ -316,8 +316,8 @@ impl Config {
         let x = &self.protection;
         known("protection", [(&x.limited, zones), (&Match::Only(x.never_block.clone()), addresses)], p);
         let ids = expand(&x.never_block, &self.address_groups);
-        for a in self.addresses.iter().filter(|a| ids.contains(&a.id) && matches!(a.value, AddressValue::Mac(_))) {
-            p.push(format!("protection: address \"{}\" is a MAC, which does not work here", a.name));
+        for a in self.addresses.iter().filter(|a| ids.contains(&a.id) && a.value.fixed().is_none()) {
+            p.push(format!("protection: address \"{}\" is a MAC or a list, which does not work here", a.name));
         }
         if !(1..=8760).contains(&x.block_hours) {
             p.push("protection: the time must be 1 to 8760 hours".into());
@@ -385,8 +385,8 @@ impl Config {
             }
             known(&w, [(&s.access, addresses)], p);
             let ids = expand(s.access.ids(), &self.address_groups);
-            for a in self.addresses.iter().filter(|a| ids.contains(&a.id) && matches!(a.value, AddressValue::Mac(_))) {
-                p.push(format!("{w}: address \"{}\" is a MAC, which does not work here", a.name));
+            for a in self.addresses.iter().filter(|a| ids.contains(&a.id) && a.value.fixed().is_none()) {
+                p.push(format!("{w}: address \"{}\" is a MAC or a list, which does not work here", a.name));
             }
             let own = self.certificates.iter().find(|x| x.id == s.certificate);
             if own.is_none() && ![ACME, PLAIN].contains(&s.certificate.to_string().as_str()) {
@@ -443,7 +443,7 @@ impl Config {
     fn check_objects(&self, p: &mut Vec<String>) {
         let mut macs = HashMap::new();
         for a in &self.addresses {
-            if let AddressValue::Mac(m) = a.value
+            if let AddressValue::Mac(m) = &a.value
                 && let Some(other) = macs.insert(m, &a.name)
             {
                 p.push(format!("address \"{}\": same MAC as \"{other}\"", a.name));

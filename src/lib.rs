@@ -13,6 +13,7 @@ pub mod guard;
 pub mod ha;
 pub mod health;
 pub mod leases;
+pub mod lists;
 pub mod logs;
 pub mod lookup;
 pub mod mail;

@@ -93,7 +93,7 @@ fn compare(ns: &str, addr: &str, port: u16, got: &str) {
     let set = run("nft list set ip phoenix dyn_vm");
     let members = set.contains("10.1.0.2").then(|| "10.1.0.2".parse().unwrap()).into_iter().collect();
     let q = Question { source, destination: addr.parse().unwrap(), protocol: Protocol::Tcp, port: Some(port), app: None };
-    let a = lookup::answer(&c, &HashMap::from([("vm".parse().unwrap(), members)]), q, system::route).unwrap();
+    let a = lookup::answer(&c, &HashMap::from([("vm".parse().unwrap(), members)]), &HashMap::new(), q, system::route).unwrap();
     assert_eq!(a.action == Action::Allow, !got.is_empty(), "{ns} to {addr}:{port}: got {got:?}, predicted {a:?}");
     if let Some((_, seen)) = got.split_once(' ') {
         let seen_by_host = a.source_nat.map_or(Some(source), |n| n.address).unwrap();

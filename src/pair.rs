@@ -9,8 +9,8 @@ use crate::{
     accounts::{PairKey, Shared, random_text},
     api::App,
     guard::Block,
-    ha, leases,
-    model::Config,
+    ha, leases, lists,
+    model::{Config, Id},
     proxy, release,
     store::{Apply, Store, Version, now},
     syslog::Severity,
@@ -57,6 +57,9 @@ pub struct Report {
     /// Hash of the blocked addresses.
     #[serde(default)]
     pub blocks: String,
+    /// Hash of the lists from the web.
+    #[serde(default)]
+    pub lists: String,
 }
 
 /// The answer has only what is newer than what the question reported.
@@ -71,6 +74,8 @@ pub struct Answer {
     acme: Option<String>,
     #[serde(default)]
     blocks: Option<Vec<Block>>,
+    #[serde(default)]
+    lists: Option<Vec<(Id, String)>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -192,6 +197,7 @@ fn report<A: Apply>(app: &App<A>, store: Option<&mut Store<A>>, config: &Config,
         leases: hex(&hash(leases)),
         acme: hex(&hash(&proxy::acme_store())),
         blocks,
+        lists: lists::hash(lists::DIR.as_ref()),
     })
 }
 
@@ -230,7 +236,8 @@ pub fn answer<A: Apply>(app: &App<A>, theirs: &Report) -> Result<Answer, String>
     let acme = Some(proxy::acme_store()).filter(|a| report.active && !a.is_empty() && hex(&hash(a)) != theirs.acme);
     let blocks = lock(&app.accounts).blocks(now()).map_err(|e| e.to_string())?;
     let blocks = Some(blocks).filter(|b| report.active && hash_blocks(b) != theirs.blocks);
-    Ok(Answer { report, version, accounts: shared.transpose()?, leases, acme, blocks })
+    let lists = (report.active && report.lists != theirs.lists).then(|| lists::export(lists::DIR.as_ref()));
+    Ok(Answer { report, version, accounts: shared.transpose()?, leases, acme, blocks, lists })
 }
 
 /// A code with which another firewall can join for some minutes.
@@ -454,6 +461,9 @@ fn take<A: Apply>(app: &App<A>, m: &mut Memory, a: Answer, mine: &Report) -> Res
     }
     if let Some(all) = a.blocks.as_ref().filter(|_| !mine.active) {
         lock(&app.accounts).replace_blocks(all).map_err(|e| e.to_string())?;
+    }
+    if let Some(all) = a.lists.as_ref().filter(|_| !mine.active) {
+        lists::import(lists::DIR.as_ref(), all).map_err(|e| format!("address lists: {e}"))?;
     }
     let id = a.report.version.unwrap_or_default();
     let Some(v) = a.version.filter(|_| m.failed.is_none_or(|(old, at)| old != id || at + RETRY <= now())) else {

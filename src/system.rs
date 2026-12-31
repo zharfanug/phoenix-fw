@@ -7,7 +7,7 @@ use crate::{
     accounts::random_text,
     apps::Classes,
     devices::with_devices,
-    guard, ha, leases,
+    guard, ha, leases, lists,
     lookup::Hop,
     model::*,
     nft::{self, Live},
@@ -56,6 +56,8 @@ pub struct System {
     repeat_at: u64,
     /// Attackers whose packets are dropped.
     blocked: BTreeSet<Range>,
+    /// Which change of the lists from the web the ruleset has.
+    lists_seen: u64,
     /// Everyone on the list, also those whom the configuration spares.
     wanted: BTreeSet<Range>,
     /// How often sites asked for missing certificates, and when to ask again.
@@ -79,6 +81,7 @@ impl Default for System {
             names: BTreeMap::new(),
             repeat_at: 0,
             blocked: BTreeSet::new(),
+            lists_seen: 0,
             wanted: BTreeSet::new(),
             acme_attempt: 0,
             acme_at: 0,
@@ -364,6 +367,29 @@ impl System {
         run("systemctl", &["--no-block", verb, CROWDSEC]).map(drop)
     }
 
+    /// Takes over lists from the web that were fetched again.
+    fn follow_lists(&mut self) -> Result<(), String> {
+        let (Some(c), new) = (&self.current, lists::changes()) else { return Ok(()) };
+        if new == self.lists_seen {
+            return Ok(());
+        }
+        let mut text = String::new();
+        for (id, all) in lists::read(c, lists::DIR.as_ref()) {
+            let set = nft::dynamic_set(&id);
+            text += &format!("flush set ip phoenix {set}\n");
+            if !all.is_empty() {
+                text += &format!("add element ip phoenix {set} {{ {} }}\n", nft::join(all));
+            }
+        }
+        if !text.is_empty() {
+            let file = self.run.join("lists.nft");
+            put(&file, &text).map_err(|e| format!("write address lists: {e}"))?;
+            run("nft", &["-f", &file.to_string_lossy()])?;
+        }
+        self.lists_seen = new;
+        Ok(())
+    }
+
     /// Drops who is on the list now, and nobody else.
     fn follow_blocked(&mut self) -> Result<(), String> {
         let Some(c) = &self.current else { return Ok(()) };
@@ -587,10 +613,12 @@ impl Apply for System {
         let io = |e: io::Error| format!("write service files: {e}");
         let leases = leases::read(&self.leases, now()).unwrap_or_default();
         self.blocked = guard::dropped(c, &self.wanted);
+        self.lists_seen = lists::changes();
         let live = Live {
             missing: Self::missing(c)?,
             blocked: self.blocked.clone(),
             members: leases::members(c, &leases),
+            lists: lists::read(c, lists::DIR.as_ref()),
             hits: hits().unwrap_or_default(),
         };
         let files = self.files(c, &live);
@@ -683,7 +711,7 @@ impl Apply for System {
                 self.set_sites(c, true)?;
             }
         }
-        let blocked = self.follow_blocked();
+        let blocked = self.follow_blocked().and(self.follow_lists());
         self.follow_leases(now).and(blocked)
     }
 

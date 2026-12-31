@@ -69,6 +69,7 @@ impl Firewall {
             data: dir.path().into(),
             syslog: Arc::default(),
             mailer: Default::default(),
+            lists: Default::default(),
             alerts: Mutex::default(),
             pair: Mutex::default(),
         });

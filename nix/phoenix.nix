@@ -191,7 +191,7 @@ in
         wantedBy = [ "multi-user.target" ];
         requires = [ "phoenix-closed.service" ];
         after = [ "phoenix-closed.service" "systemd-networkd.service" "systemd-tmpfiles-setup.service" "vmware.service" ];
-        path = with pkgs; [ conntrack-tools crowdsec frr iproute2 kea keepalived nettools nftables nix open-vm-tools-headless shadow systemd tcpdump unbound util-linux wireguard-tools zstd ];
+        path = with pkgs; [ conntrack-tools crowdsec curl frr iproute2 kea keepalived nettools nftables nix open-vm-tools-headless shadow systemd tcpdump unbound util-linux wireguard-tools zstd ];
         environment = {
           PHOENIX_ROLE = "${role}";
           PHOENIX_WEB = "${cfg.web}";
