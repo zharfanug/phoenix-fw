@@ -135,6 +135,9 @@ impl Config {
             if let Some(z) = i.zone.as_ref().filter(|z| !zones.contains(z)) {
                 p.push(format!("interface {}: unknown zone {z}", i.name));
             }
+            if [i.limit_in, i.limit_out].into_iter().flatten().any(|n| !(1..=100_000).contains(&n)) {
+                p.push(format!("interface {}: a limit must be between 1 and 100000 Mbit/s", i.name));
+            }
             if i.mtu.is_some_and(|m| !(576..=9216).contains(&m)) {
                 p.push(format!("interface {}: MTU must be 576 to 9216", i.name));
             }

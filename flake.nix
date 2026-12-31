@@ -52,6 +52,7 @@
         sites = test ./nix/test-sites.nix;
         guard = test ./nix/test-guard.nix;
         detect = test ./nix/test-detect.nix;
+        limits = test ./nix/test-limits.nix;
       };
     };
 }

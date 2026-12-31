@@ -19,6 +19,7 @@ Status: early development, not ready for production.
 - Web sites published through a reverse proxy, with automatic certificates (ACME)
 - Protection for sites: attackers are blocked, a web application firewall (CrowdSec),
   limits for each source address
+- Bandwidth limits for interfaces, with equal shares for the computers behind them
 - Detection of known attacks in the traffic of chosen zones (Suricata)
 - VPN between sites and for devices (WireGuard), with a portal where people add their
   own devices. OSPF, also through tunnels
@@ -165,6 +166,15 @@ is chosen.
 - It reads the first 1 MB of each direction of a session. Encrypted content is not seen,
   only names and addresses. Tunnels are not looked at.
 - In a pair only the active firewall looks, and each keeps its own log.
+
+## Bandwidth limits
+Network > Interfaces, "Limit in" and "Limit out", in Mbit/s. On the internet interface
+these are download and upload. Set them a little below the speed of the line. Then the
+queue is here and not at the provider: each computer gets an equal share, however many
+connections it opens, and calls stay clear during large downloads.
+
+- Out, packets marked for priority (DSCP) go first, such as those of phones.
+- Limits are for interfaces, not for rules or tunnels.
 
 ## Address lists
 An address of the type "List from the web" holds what a web address publishes: one

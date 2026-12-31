@@ -7,7 +7,7 @@ use crate::{
     accounts::random_text,
     apps::Classes,
     devices::with_devices,
-    guard, ha, ids, leases, lists,
+    guard, ha, ids, leases, limits, lists,
     lookup::Hop,
     model::*,
     nft::{self, Live},
@@ -113,7 +113,7 @@ pub fn adapters() -> Result<Vec<Adapter>, String> {
     let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
     Ok(list
         .iter()
-        .filter(|i| i["link_type"] == "ether")
+        .filter(|i| i["link_type"] == "ether" && !limits::is_detour(&text(&i["ifname"])))
         .map(|i| Adapter {
             name: text(&i["ifname"]),
             mac: text(&i["address"]),
@@ -129,7 +129,7 @@ pub fn adapters() -> Result<Vec<Adapter>, String> {
         .collect())
 }
 
-fn run(cmd: &str, args: &[&str]) -> Result<String, String> {
+pub(crate) fn run(cmd: &str, args: &[&str]) -> Result<String, String> {
     let out = Command::new(cmd).args(args).output().map_err(|e| format!("{cmd}: {e}"))?;
     if out.status.success() {
         return Ok(String::from_utf8_lossy(&out.stdout).into());
@@ -700,6 +700,9 @@ impl Apply for System {
             let name = i.name.to_string();
             let mtu = i.mtu.unwrap_or(1500).to_string();
             run("ip", &["link", "set", &name, "mtu", &mtu, "up"])?;
+        }
+        for a in adapters()? {
+            limits::set(&a.name, c.interfaces.iter().find(|i| i.name.to_string() == a.name))?;
         }
         if let Some(a) = c.ha_link().and_then(|i| i.address) {
             await_address(&a.to_string());

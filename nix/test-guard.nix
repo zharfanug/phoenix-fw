@@ -182,18 +182,23 @@ in
             ]
         commit(allow)
         client.succeed("ip route add 10.1.0.0/24 via 198.51.100.1")
-        client.execute("curl -s --limit-rate 200k --interface 198.51.100.3 -o /tmp/big http://10.1.0.2:9000/big >&2 &")
-        size = lambda: int(client.succeed("stat -c %s /tmp/big 2>/dev/null || echo 0"))
-        wait(lambda: size() > 500000, "it is downloading")
-        api("POST", "blocked", {"address": "198.51.100.2/31", "hours": 1, "reason": "both"})
-        time.sleep(4)
-        before = size()
-        time.sleep(5)
-        assert size() - before < 300000, (before, size())
-        assert not reaches(3) and not reaches(2)
-        api("DELETE", "blocked/198.51.100.2%2F31")
-        wait(lambda: reaches(3), "let in again", 10)
-        client.succeed("pkill curl")
+        # What curl writes says little: it may still read what came before.
+        arrived = lambda: int(client.succeed("cat /sys/class/net/eth1/statistics/rx_bytes"))
+        for _ in range(5):
+            client.execute("curl -s --limit-rate 2M --interface 198.51.100.3 -o /tmp/big http://10.1.0.2:9000/big >&2 &")
+            start = arrived()
+            wait(lambda: arrived() - start > 5000000, "it is downloading")
+            api("POST", "blocked", {"address": "198.51.100.2/31", "hours": 1, "reason": "both"})
+            time.sleep(4)
+            before = arrived()
+            time.sleep(4)
+            more = arrived() - before
+            print(f"{more} bytes arrived after the block")
+            assert more < 50000, more
+            assert not reaches(3) and not reaches(2)
+            client.succeed("pkill curl")
+            api("DELETE", "blocked/198.51.100.2%2F31")
+            wait(lambda: reaches(3), "let in again", 10)
 
     with subtest("port scans"):
         client.succeed("""cat > /tmp/ports.py <<'EOF'

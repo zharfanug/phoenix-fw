@@ -95,6 +95,8 @@ impl Settings {
             mode: if address.is_some() { Mode::Static } else { Mode::Dhcp },
             address,
             mtu: None,
+            limit_in: None,
+            limit_out: None,
             allow: [LocalService::Ping, LocalService::Https, LocalService::Ssh].into(),
             comment: "Management".into(),
         });

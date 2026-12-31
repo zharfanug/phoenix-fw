@@ -14,6 +14,7 @@ pub mod ha;
 pub mod health;
 pub mod ids;
 pub mod leases;
+pub mod limits;
 pub mod lists;
 pub mod logs;
 pub mod lookup;

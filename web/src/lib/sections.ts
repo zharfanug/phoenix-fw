@@ -186,6 +186,8 @@ export const sections: Record<string, Section> = {
       { key: "address", label: "Address", type: "text", hint: "10.0.0.1/24. Only when fixed." },
       { key: "second_address", label: "Address of the second firewall", type: "text", detail: true, hint: "Only with high availability, on interfaces without a zone. In zones, the active firewall has the address." },
       { key: "mtu", label: "MTU", type: "number", detail: true },
+      { key: "limit_in", label: "Limit in (Mbit/s)", type: "number", detail: true, hint: "The most that comes in here. On the internet interface this is the download. Set it a little below the speed of the line: computers then get equal shares and calls stay clear. Empty: no limit." },
+      { key: "limit_out", label: "Limit out (Mbit/s)", type: "number", detail: true, hint: "The most that leaves here, such as the upload." },
       { key: "allow", label: "Reachable here", type: "many", options: same("ping", "https", "ssh", "dns", "dhcp", "portal"), hint: "Services of the firewall itself. “portal” is the VPN portal, on port 4443." },
       comment,
     ],

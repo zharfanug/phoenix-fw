@@ -290,6 +290,12 @@ pub struct Interface {
     pub second_address: Option<Cidr>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mtu: Option<u16>,
+    /// The most that comes in here, in Mbit/s.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_in: Option<u32>,
+    /// The most that leaves here, in Mbit/s.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_out: Option<u32>,
     /// Services of the firewall itself that hosts here may use.
     #[serde(default)]
     pub allow: BTreeSet<LocalService>,
