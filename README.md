@@ -15,6 +15,7 @@ Status: early development, not ready for production.
 - Alerts, syslog forwarding (UDP, TCP, TLS), metrics for Prometheus
 - Two firewalls as a pair: when one fails, the other goes on with the same sessions
 - Rules by application and web category (App-ID), without decryption
+- Web sites published through a reverse proxy, with automatic certificates (ACME)
 - VPN between sites and for devices (WireGuard), with a portal where people add their
   own devices. OSPF, also through tunnels
 - Signed upgrades. A release that does not start is replaced by the old one
@@ -101,6 +102,23 @@ recognised by their first bytes. Nothing is decrypted.
   category "VPN and proxy" and DNS over HTTPS where that matters. Only the first host
   name of a session counts.
 
+## Web sites
+Under Sites, the firewall passes web sites on to servers behind it, by host name and path
+(HTTP/1.1, HTTP/2, HTTP/3). Choose the interfaces under Settings. Ports 80 and 443 there
+then lead to the sites, so such an interface cannot offer the web interface of the
+firewall.
+
+- Certificates come from Let's Encrypt or another ACME server, which must reach port 80.
+  If that fails, the firewall raises an alert and asks again every 20 minutes. You can
+  also add your own. Private keys are kept outside the configuration.
+- For each site: allowed client addresses, requests per second, a login check (forward
+  auth, such as authentik), HSTS, several servers with a health check.
+- A new server gets requests until its first health check, up to 5 seconds later.
+- The firewall itself connects to the servers, so security rules do not apply to sites.
+  Servers see the firewall as client, and the real one in `X-Forwarded-For`.
+- Header names with underscores are removed when they look like another header.
+- A pair shares certificates. Open connections to sites end when the other one takes over.
+
 ## OSPF
 Add interfaces and tunnels under Network > OSPF interfaces. They need a zone. Networks
 with users should be passive: announced, but without neighbours. What neighbours and
@@ -153,7 +171,7 @@ new password for the web interface and turns the login codes of `admin` off.
 
 ## Test
     tests/run.sh        # unit tests, packets through real rules, a real LDAP server
-    nix/run.sh check    # virtual networks: a gateway, directory logins, a pair, VPN, App-ID
+    nix/run.sh check    # virtual networks: a gateway, directory logins, a pair, VPN, App-ID, sites
     nix/run.sh boot     # the disk image: boot, login, resize, upgrades
 
 ## License

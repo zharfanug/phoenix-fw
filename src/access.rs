@@ -79,13 +79,18 @@ pub fn changed(a: &Config, b: &Config) -> BTreeSet<Area> {
         app_id,
         policy,
         nat,
+        proxy,
+        certificates,
+        sites,
         dhcp,
         dns,
     } = a;
     let objects = (addresses, address_groups, services, service_groups, url_categories)
         == (&b.addresses, &b.address_groups, &b.services, &b.service_groups, &b.url_categories);
-    let network = (zones, interfaces, tunnels, peers, routes, ospf, ospf_interfaces, portal, dhcp, dns)
-        == (&b.zones, &b.interfaces, &b.tunnels, &b.peers, &b.routes, &b.ospf, &b.ospf_interfaces, &b.portal, &b.dhcp, &b.dns);
+    let web = (proxy, certificates, sites) == (&b.proxy, &b.certificates, &b.sites);
+    let network = web
+        && (zones, interfaces, tunnels, peers, routes, ospf, ospf_interfaces, portal, dhcp, dns)
+            == (&b.zones, &b.interfaces, &b.tunnels, &b.peers, &b.routes, &b.ospf, &b.ospf_interfaces, &b.portal, &b.dhcp, &b.dns);
     let device = (hostname, ntp, roles, require_codes, ldap, ldap_groups, syslog, ha)
         == (&b.hostname, &b.ntp, &b.roles, &b.require_codes, &b.ldap, &b.ldap_groups, &b.syslog, &b.ha);
     [

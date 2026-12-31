@@ -71,6 +71,38 @@ checked_text!(
     "interface name",
     |s| chars(s, 15, "._-") && s.starts_with(|c: char| c.is_ascii_alphabetic()) && s != "lo"
 );
+checked_text!(
+    /// Address of a web server, with an optional path.
+    Url,
+    "address, such as http://10.0.0.5:8080",
+    |s| {
+        let Some(rest) = s.strip_prefix("http://").or_else(|| s.strip_prefix("https://")) else { return false };
+        let (host, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+        s.len() <= 1024 && host.parse::<HostPort>().is_ok() && (path.is_empty() || path.parse::<UrlPath>().is_ok())
+    }
+);
+checked_text!(
+    /// Start of the path of a web address.
+    UrlPath,
+    "path, such as /app",
+    |s| s.starts_with('/') && chars(s, 512, "/._~-")
+);
+checked_text!(
+    /// An address for mail.
+    Email,
+    "mail address",
+    |s| s.split_once('@').is_some_and(|(user, host)| chars(user, 64, "._+-") && host.parse::<Domain>().is_ok())
+);
+
+impl Url {
+    /// The host, and whether a path follows it.
+    pub fn host(&self) -> (&str, bool) {
+        let rest = self.0.split_once("//").map_or("", |(_, r)| r);
+        let (host, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+        (host.split(':').next().unwrap_or_default(), !path.is_empty())
+    }
+}
+
 checked_text!(HostName, "host name", label);
 checked_text!(Domain, "domain name", |s| s.len() <= 253 && s.split('.').all(label));
 

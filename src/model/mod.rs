@@ -66,6 +66,12 @@ pub struct Config {
     #[serde(default)]
     pub nat: Vec<NatRule>,
     #[serde(default)]
+    pub proxy: Proxy,
+    #[serde(default)]
+    pub certificates: Vec<Certificate>,
+    #[serde(default)]
+    pub sites: Vec<Site>,
+    #[serde(default)]
     pub dhcp: Vec<DhcpServer>,
     #[serde(default)]
     pub dns: Dns,
@@ -98,6 +104,9 @@ impl Config {
             app_id: AppId::default(),
             policy: vec![],
             nat: vec![],
+            proxy: Proxy::default(),
+            certificates: vec![],
+            sites: vec![],
             dhcp: vec![],
             dns: Dns::default(),
         }
@@ -337,6 +346,75 @@ pub struct Route {
     pub gateway: Ipv4Addr,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metric: Option<u32>,
+}
+
+/// Certificate of a site: from a public authority, on demand.
+pub const ACME: &str = "acme";
+/// No certificate: the site is not encrypted.
+pub const PLAIN: &str = "http";
+
+/// How web sites are published. See [`Site`].
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Proxy {
+    /// Where ports 80 and 443 lead to the sites.
+    pub interfaces: Vec<Nic>,
+    /// The authority warns here before a certificate ends.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub acme_email: Option<Email>,
+    /// Missing: Let's Encrypt.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub acme_server: Option<Url>,
+    /// Certificates in PEM form that the server is checked with.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub acme_ca: String,
+}
+
+/// Its private key is not part of the configuration.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Certificate {
+    pub id: Id,
+    pub name: Name,
+    /// In PEM form, followed by those of the authorities in between.
+    pub chain: String,
+}
+
+/// A web site that the firewall passes on to servers behind it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Site {
+    pub id: Id,
+    pub name: Name,
+    #[serde(default)]
+    pub disabled: bool,
+    pub hosts: Vec<Domain>,
+    /// Only what starts like this. The longest match wins.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<UrlPath>,
+    /// Requests are spread over all of them.
+    pub servers: Vec<Url>,
+    /// Accept any certificate of the servers.
+    #[serde(default)]
+    pub any_server_certificate: bool,
+    /// Servers that do not answer this well get no requests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health_path: Option<UrlPath>,
+    /// A [`Certificate`], [`ACME`] or [`PLAIN`].
+    pub certificate: Id,
+    /// Who may come in.
+    #[serde(default)]
+    pub access: Match,
+    /// For each client address.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requests_per_second: Option<u16>,
+    /// Asked about each request, such as authentik. It answers 2xx if the
+    /// person is logged in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login_url: Option<Url>,
+    /// Browsers never use the site without encryption again.
+    #[serde(default)]
+    pub hsts: bool,
 }
 
 /// Where people with the role `vpn` connect their own devices. Off without a

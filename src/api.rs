@@ -11,12 +11,12 @@ use crate::{
     leases,
     logs::{self, Filter},
     lookup::{self, Question},
-    model::{Config, HostPort, Protocol, PublicKey},
+    model::{Certificate, Config, HostPort, Protocol, PublicKey},
     pair::{self, Pair},
-    release,
+    proxy, release,
     store::{self, Apply, Store, now},
     syslog::Forwarder,
-    system, totp, wireguard,
+    system, tls, totp, wireguard,
 };
 use axum::{
     Extension, Json, Router,
@@ -214,6 +214,11 @@ fn only_portal() -> ApiError {
 }
 
 impl Admin {
+    fn network(&self) -> Result<(), ApiError> {
+        let may = self.rights.edit.contains(&access::Area::Network);
+        if may { Ok(()) } else { Err(ApiError::forbidden("this needs the right to edit the network")) }
+    }
+
     fn superuser(&self) -> Result<(), ApiError> {
         if self.rights.superuser { Ok(()) } else { Err(ApiError::forbidden("only a superuser may do this")) }
     }
@@ -285,6 +290,8 @@ pub fn router<A: Apply + Send + 'static>(app: Arc<App<A>>) -> Router {
         .route("/devices/{id}", delete(portal::delete_device::<A>))
         .route("/ospf", get(ospf::<A>))
         .route("/ospf/password", put(set_ospf_password::<A>))
+        .route("/keys", get(keys::<A>).post(add_key::<A>))
+        .route("/keys/{id}", delete(delete_key::<A>))
         .route("/hits", get(hits::<A>))
         .route("/admins", get(admins::<A>))
         .route("/admins/{name}", delete(delete_admin::<A>).put(set_admin::<A>))
@@ -653,6 +660,57 @@ async fn set_ospf_password<A: Apply + Send + 'static>(State(app): Ctx<A>, admin:
 #[serde(deny_unknown_fields)]
 struct TestLdap {
     user: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Key {
+    key: String,
+}
+
+/// Which private keys are here, and which certificates of the candidate need
+/// them. The keys themselves never leave.
+async fn keys<A: Apply + Send + 'static>(State(app): Ctx<A>, _: Admin) -> Reply {
+    blocking(&app, |app| {
+        let config = lock(&app.store).candidate()?;
+        let of = |x: &Certificate| tls::certificate_key_id(&x.chain).unwrap_or_default();
+        let ids: Vec<_> = lock(&app.accounts).keys()?.into_keys().collect();
+        let certificates: Vec<_> = config.certificates.iter().map(|x| json!({"id": x.id, "name": x.name, "key": of(x)})).collect();
+        ok(json!({"keys": ids, "certificates": certificates}))
+    })
+    .await
+}
+
+async fn add_key<A: Apply + Send + 'static>(State(app): Ctx<A>, admin: Admin, body: Body<Key>) -> Reply {
+    admin.network()?;
+    let Json(k) = body?;
+    let (id, pem) = tls::read_key(&k.key).map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
+    blocking(&app, move |app| {
+        admin.audit(app, "add private key", &id)?;
+        let mut store = lock(&app.store);
+        let mut accounts = lock(&app.accounts);
+        accounts.add_key(&id, &pem)?;
+        store.system().set_secrets(accounts.secrets()?);
+        ok(json!({"id": id}))
+    })
+    .await
+}
+
+async fn delete_key<A: Apply + Send + 'static>(State(app): Ctx<A>, admin: Admin, Path(id): Path<String>) -> Reply {
+    admin.network()?;
+    blocking(&app, move |app| {
+        let mut store = lock(&app.store);
+        let running = store.running()?;
+        if proxy::used_certificates(&running).any(|x| tls::certificate_key_id(&x.chain).is_ok_and(|k| k == id)) {
+            return Err(ApiError::new(StatusCode::CONFLICT, "a site uses this key"));
+        }
+        admin.audit(app, "delete private key", &id)?;
+        let mut accounts = lock(&app.accounts);
+        accounts.delete_key(&id)?;
+        store.system().set_secrets(accounts.secrets()?);
+        ok(())
+    })
+    .await
 }
 
 /// Looks up a user with the settings of the candidate, before they count.
@@ -1260,6 +1318,34 @@ mod tests {
         h.append(header::COOKIE, "x=1; phoenix_session=a".parse().unwrap());
         h.append(header::COOKIE, "phoenix_portal=b".parse().unwrap());
         assert_eq!((token(&h, false), token(&h, true)), (Some("a"), Some("b")));
+    }
+
+    #[tokio::test]
+    async fn private_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), Fake, Config::empty("phoenix".parse().unwrap())).unwrap();
+        let mut a = Accounts::open(&dir.path().join("state.db"), Arc::default()).unwrap();
+        a.set("root", "superuser", Some(PW)).unwrap();
+        a.set("view", "readonly", Some(PW)).unwrap();
+        let app = router(Arc::new(App {
+            store: store.into(),
+            accounts: a.into(),
+            data: dir.path().into(),
+            syslog: Arc::default(),
+            alerts: Mutex::default(),
+            pair: Mutex::default(),
+        }));
+        let made = rcgen::generate_simple_self_signed(vec!["www.example.com".into()]).unwrap();
+        let root = Client::login(&app, "root").await;
+        let view = Client::login(&app, "view").await;
+        let key = json!({"key": made.signing_key.serialize_pem()});
+        view.expect(403, "POST", "keys", key.clone()).await;
+        root.expect(400, "POST", "keys", json!({"key": "x"})).await;
+        let id = root.expect(200, "POST", "keys", key).await["id"].as_str().unwrap().to_string();
+        assert_eq!(root.expect(200, "GET", "keys", Value::Null).await, json!({"keys": [id], "certificates": []}));
+        view.expect(403, "DELETE", &format!("keys/{id}"), Value::Null).await;
+        root.expect(200, "DELETE", &format!("keys/{id}"), Value::Null).await;
+        assert_eq!(root.expect(200, "GET", "keys", Value::Null).await["keys"], json!([]));
     }
 
     #[tokio::test]

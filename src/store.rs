@@ -7,6 +7,7 @@
 use crate::{devices::Device, model::Config};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
+    collections::BTreeMap,
     fmt, fs,
     io::{self, Write},
     path::{Path, PathBuf},
@@ -22,6 +23,8 @@ pub struct Secrets {
     /// Empty if not set.
     pub ospf_password: String,
     pub devices: Vec<Device>,
+    /// Private keys of certificates, by [`crate::tls::read_key`].
+    pub keys: BTreeMap<String, String>,
 }
 
 pub trait Apply {
@@ -45,6 +48,10 @@ pub trait Apply {
     }
     /// Secrets of services. New ones take effect at the next refresh.
     fn set_secrets(&mut self, _s: Secrets) {}
+    /// Takes the certificates that the active firewall got by ACME.
+    fn import_acme(&mut self, _text: &str) -> Result<(), String> {
+        Ok(())
+    }
     /// Takes the DHCP leases of the active firewall.
     fn import_leases(&mut self, _text: &str) -> Result<(), String> {
         Ok(())

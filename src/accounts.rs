@@ -16,7 +16,11 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use sha_crypt::ShaCrypt;
 use sha2::{Digest, Sha256};
-use std::{collections::HashMap, path::Path, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashMap},
+    path::Path,
+    sync::Arc,
+};
 
 const IDLE_SECONDS: u64 = 30 * 60;
 /// The directory is asked again after this time, so people who left there
@@ -571,7 +575,30 @@ impl Accounts {
     }
 
     pub fn secrets(&mut self) -> Result<Secrets> {
-        Ok(Secrets { vpn_key: self.vpn_key()?, ospf_password: self.password_of(Service::Ospf)?, devices: self.devices()? })
+        Ok(Secrets {
+            vpn_key: self.vpn_key()?,
+            ospf_password: self.password_of(Service::Ospf)?,
+            devices: self.devices()?,
+            keys: self.keys()?,
+        })
+    }
+
+    /// Private keys of certificates.
+    pub fn keys(&self) -> Result<BTreeMap<String, String>> {
+        let mut q = self.db.prepare("SELECT substr(name, 5), value FROM secret WHERE name LIKE 'key:%'")?;
+        q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>().map_err(Into::into)
+    }
+
+    pub fn add_key(&mut self, id: &str, pem: &str) -> Result<()> {
+        self.db.execute("INSERT OR REPLACE INTO secret VALUES ('key:' || ?1, ?2)", [id, pem])?;
+        self.changed()
+    }
+
+    pub fn delete_key(&mut self, id: &str) -> Result<()> {
+        if self.db.execute("DELETE FROM secret WHERE name = 'key:' || ?1", [id])? == 0 {
+            return Err(Error::Refused("there is no such key".into()));
+        }
+        self.changed()
     }
 
     /// The private key of all WireGuard tunnels, which a pair shares. The first

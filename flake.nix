@@ -49,6 +49,7 @@
         vpn = test ./nix/test-vpn.nix;
         ospf = test ./nix/test-ospf.nix;
         apps = test ./nix/test-apps.nix;
+        sites = test ./nix/test-sites.nix;
       };
     };
 }

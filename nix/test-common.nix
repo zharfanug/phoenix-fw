@@ -1,6 +1,33 @@
 # What the VM tests share: the firewall as a test machine, and its API.
 { phoenix }:
-{
+rec {
+  certificate = pkgs: name: names: pkgs.runCommand "certificate-${name}" { nativeBuildInputs = [ pkgs.openssl ]; } ''
+    mkdir $out
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 3650 -subj "/CN=${name}" \
+      -keyout $out/${name}.key -out $out/${name}.pem -addext "subjectAltName=${names}"
+  '';
+  acmeCertificate = pkgs: certificate pkgs "acme" "IP:198.51.100.2";
+
+  # An authority at https://198.51.100.2:14000/dir. It finds all of example.com
+  # at 198.51.100.1.
+  acme = { pkgs, ... }: {
+    services.dnsmasq = { enable = true; settings = { address = "/example.com/198.51.100.1"; local = "/example.com/"; }; };
+    systemd.services.pebble = {
+      wantedBy = [ "multi-user.target" ];
+      environment.PEBBLE_VA_NOSLEEP = "1";
+      serviceConfig.ExecStart = "${pkgs.pebble}/bin/pebble -dnsserver 127.0.0.1:53 -config ${pkgs.writeText "pebble.json" (builtins.toJSON {
+        pebble = {
+          listenAddress = "0.0.0.0:14000";
+          managementListenAddress = "0.0.0.0:15000";
+          certificate = "${acmeCertificate pkgs}/acme.pem";
+          privateKey = "${acmeCertificate pkgs}/acme.key";
+          httpPort = 80;
+          tlsPort = 443;
+        };
+      })}";
+    };
+  };
+
   firewall = vlans: { lib, ... }: {
     imports = [ phoenix ];
     virtualisation.vlans = vlans;

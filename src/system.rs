@@ -10,9 +10,9 @@ use crate::{
     lookup::Hop,
     model::*,
     nft::{self, Live},
-    ospf,
+    ospf, proxy,
     store::{Apply, Secrets, now},
-    wireguard,
+    tls, wireguard,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -53,6 +53,9 @@ pub struct System {
     names: BTreeMap<String, Ipv4Addr>,
     /// When to set everything again, in case a service lost it.
     repeat_at: u64,
+    /// How often sites asked for missing certificates, and when to ask again.
+    acme_attempt: u32,
+    acme_at: u64,
 }
 
 impl Default for System {
@@ -70,6 +73,8 @@ impl Default for System {
             members: HashMap::new(),
             names: BTreeMap::new(),
             repeat_at: 0,
+            acme_attempt: 0,
+            acme_at: 0,
         }
     }
 }
@@ -180,9 +185,10 @@ const CONNTRACKD: &str = "phoenix-conntrackd";
 const KEEPALIVED: &str = "phoenix-keepalived";
 const ZEBRA: &str = "phoenix-zebra";
 const OSPFD: &str = "phoenix-ospfd";
+const TRAEFIK: &str = "phoenix-traefik";
 
 /// Which services run besides ours, and whether this configuration needs them.
-fn services(c: &Config, active: bool) -> [(&'static str, bool); 7] {
+fn services(c: &Config, active: bool) -> [(&'static str, bool); 8] {
     let ha = c.ha.link.is_some();
     let ospf = active && !c.ospf_interfaces.is_empty();
     [
@@ -193,6 +199,7 @@ fn services(c: &Config, active: bool) -> [(&'static str, bool); 7] {
         (KEEPALIVED, ha),
         (ZEBRA, ospf),
         (OSPFD, ospf),
+        (TRAEFIK, active && proxy::is_on(c)),
     ]
 }
 
@@ -271,21 +278,30 @@ impl System {
             return run("systemctl", &["stop", OSPFD, ZEBRA]).map(drop);
         };
         let path = self.run.join("ospfd.conf");
-        let changed = !fs::read(&path).is_ok_and(|now| now == text.as_bytes());
-        if changed {
-            let write = || {
-                let _ = fs::remove_file(&path);
-                let mut f = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path)?;
-                f.write_all(text.as_bytes())
-            };
-            write().map_err(|e| format!("{}: {e}", path.display()))?;
-            run("chown", &["frr", &path.to_string_lossy()])?;
-        }
+        let changed = put_secret(&path, &text, "frr")?;
         if !active {
             return run("systemctl", &["stop", OSPFD, ZEBRA]).map(drop);
         }
         run("systemctl", &["start", ZEBRA])?;
         run("systemctl", &[if changed { "restart" } else { "start" }, OSPFD]).map(drop)
+    }
+
+    /// Publishes the web sites. Traefik follows changes of sites by itself, so
+    /// open connections stay.
+    fn set_sites(&self, c: &Config, active: bool) -> Result<(), String> {
+        if !proxy::is_on(c) {
+            return run("systemctl", &["stop", TRAEFIK]).map(drop);
+        }
+        let (fixed, dynamic, ca) = (self.run.join("traefik.yaml"), self.run.join("sites.yaml"), self.run.join("acme-ca.pem"));
+        let io = |e: io::Error| format!("write settings of sites: {e}");
+        put_secret(&dynamic, &proxy::dynamic(c, &self.secrets.keys, self.acme_attempt), "traefik")?;
+        let changed = put(&ca, &c.proxy.acme_ca).map_err(io)? | put(&fixed, &proxy::fixed(c, &dynamic, &ca)).map_err(io)?;
+        let verb = match (active, changed) {
+            (false, _) => "stop",
+            (true, true) => "restart",
+            (true, false) => "start",
+        };
+        run("systemctl", &[verb, TRAEFIK]).map(drop)
     }
 
     fn switch_tunnels(&self, active: bool) -> Result<(), String> {
@@ -303,7 +319,7 @@ impl System {
         let Some(c) = &self.current else { return Ok(()) };
         let active = self.is_active(c);
         if active != self.active {
-            for (unit, wanted) in services(c, active).into_iter().filter(|(u, _)| [KEA, ZEBRA, OSPFD].contains(u)) {
+            for (unit, wanted) in services(c, active).into_iter().filter(|(u, _)| [KEA, ZEBRA, OSPFD, TRAEFIK].contains(u)) {
                 run("systemctl", &[if wanted { "start" } else { "stop" }, unit])?;
             }
             // phoenix-role did it as well, unless it was too early.
@@ -423,6 +439,24 @@ fn put(path: &Path, content: &str) -> io::Result<bool> {
     Ok(true)
 }
 
+/// Writes a file that only one user can read. Returns whether the content is new.
+fn put_secret(path: &Path, content: &str, user: &str) -> Result<bool, String> {
+    if fs::read(path).is_ok_and(|now| now == content.as_bytes()) {
+        return Ok(false);
+    }
+    let tmp = path.with_extension("new");
+    let write = || {
+        let _ = fs::remove_file(&tmp);
+        let mut f = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+        f.write_all(content.as_bytes())
+    };
+    let failed = |e: io::Error| format!("{}: {e}", path.display());
+    write().map_err(failed)?;
+    run("chown", &[user, &tmp.to_string_lossy()])?;
+    fs::rename(&tmp, path).map_err(failed)?;
+    Ok(true)
+}
+
 impl Apply for System {
     fn check(&mut self, c: &Config) -> Result<(), String> {
         let c = &c.local(self.node);
@@ -438,6 +472,11 @@ impl Apply for System {
         }
         if c.ospf.authenticate && !c.ospf_interfaces.is_empty() && self.secrets.ospf_password.is_empty() {
             return Err("OSPF: set the password first".into());
+        }
+        for x in proxy::used_certificates(c) {
+            if !self.secrets.keys.contains_key(&tls::certificate_key_id(&x.chain)?) {
+                return Err(format!("certificate \"{}\": add its private key first", x.name));
+            }
         }
         let files = self.files(c, &Live::default());
         let mut errors = Vec::new();
@@ -523,6 +562,8 @@ impl Apply for System {
             run("systemctl", &[wait, &[verb, unit]].concat())?;
         }
         self.set_ospf(c, self.active)?;
+        self.set_sites(c, self.active)?;
+        self.acme_at = now() + 120;
         self.new_secrets = false;
         self.current = Some(c.clone());
         self.repeat_at = 0;
@@ -534,10 +575,21 @@ impl Apply for System {
         if self.new_secrets
             && let Some(c) = self.current.take()
         {
-            let result = self.set_tunnels(&c, self.active).and_then(|()| self.set_ospf(&c, self.active));
+            let result = self
+                .set_tunnels(&c, self.active)
+                .and_then(|()| self.set_ospf(&c, self.active))
+                .and_then(|()| self.set_sites(&c, self.active));
             self.current = Some(c);
             result.map_err(|e| format!("changing secrets of services failed: {e}"))?;
             self.new_secrets = false;
+        }
+        if now >= self.acme_at {
+            // Authorities allow five failures in an hour.
+            self.acme_at = now + 20 * 60;
+            if let Some(c) = self.current.as_ref().filter(|c| self.active && proxy::is_waiting(c)) {
+                self.acme_attempt += 1;
+                self.set_sites(c, true)?;
+            }
         }
         self.follow_leases(now)
     }
@@ -555,6 +607,13 @@ impl Apply for System {
             self.secrets = s;
             self.new_secrets = true;
         }
+    }
+
+    fn import_acme(&mut self, text: &str) -> Result<(), String> {
+        if self.active || self.current.as_ref().is_none_or(|c| self.is_active(c)) {
+            return Ok(());
+        }
+        put_secret(proxy::ACME_STORE.as_ref(), text, "traefik").map(drop)
     }
 
     fn import_leases(&mut self, text: &str) -> Result<(), String> {

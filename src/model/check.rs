@@ -1,5 +1,10 @@
 use super::*;
-use crate::{access, apps::CATALOG, nft::SESSION_PORT, tls};
+use crate::{
+    access,
+    apps::CATALOG,
+    nft::{SESSION_PORT, expand},
+    proxy, tls,
+};
 use std::collections::{HashMap, HashSet};
 
 impl Config {
@@ -51,6 +56,7 @@ impl Config {
         self.check_ospf(&mut p);
         self.check_portal(&mut p);
         self.check_objects(&mut p);
+        self.check_sites(&addresses, &mut p);
         check_groups(&self.address_groups, &addresses, &mut p);
         check_groups(&self.service_groups, &services, &mut p);
 
@@ -187,8 +193,8 @@ impl Config {
             if !zones.contains(&t.zone) {
                 p.push(format!("{w}: unknown zone {}", t.zone));
             }
-            if t.port < 1024 || t.port == SESSION_PORT {
-                p.push(format!("{w}: the port must be 1024 or higher, and not {SESSION_PORT}"));
+            if t.port < 1024 || [SESSION_PORT, proxy::HTTPS].contains(&t.port) {
+                p.push(format!("{w}: the port must be 1024 or higher, and not {SESSION_PORT} or {}", proxy::HTTPS));
             }
             if !ports.insert(t.port) {
                 p.push(format!("{w}: another tunnel has port {}", t.port));
@@ -283,6 +289,85 @@ impl Config {
         }
         for n in self.portal.networks.iter().filter(|n| **n != n.network()) {
             p.push(format!("VPN portal: did you mean {}?", n.network()));
+        }
+    }
+
+    fn check_sites(&self, addresses: &HashSet<&Id>, p: &mut Vec<String>) {
+        for n in &self.proxy.interfaces {
+            match self.ports().find(|x| x.name == *n) {
+                None => p.push(format!("sites: there is no interface {n}")),
+                Some(x) if x.zone.is_none() => p.push(format!("sites: interface {n} needs a zone")),
+                Some(x) if x.allow.contains(&LocalService::Https) => {
+                    p.push(format!("sites: port 443 of {n} already leads to the web interface of this firewall"));
+                }
+                Some(_) => {}
+            }
+        }
+        if !self.proxy.acme_ca.is_empty()
+            && let Err(e) = tls::read_ca(&self.proxy.acme_ca)
+        {
+            p.push(format!("sites: the CA certificate is not valid: {e}"));
+        }
+        unique("certificate", self.certificates.iter().map(|x| (&x.id, &x.name)), p);
+        for x in &self.certificates {
+            if [ACME, PLAIN].contains(&x.id.to_string().as_str()) {
+                p.push(format!("certificate \"{}\": {} is built in", x.name, x.id));
+            }
+            if let Err(e) = tls::certificate_key_id(&x.chain) {
+                p.push(format!("certificate \"{}\": {e}", x.name));
+            }
+        }
+        unique("site", self.sites.iter().map(|s| (&s.id, &s.name)), p);
+        if self.proxy.interfaces.is_empty() && self.sites.iter().any(|s| !s.disabled) {
+            p.push("sites: choose the interfaces where they are reached".into());
+        }
+        let mut taken = HashMap::new();
+        for s in &self.sites {
+            let w = format!("site \"{}\"", s.name);
+            if s.hosts.is_empty() {
+                p.push(format!("{w}: no host names"));
+            }
+            if s.servers.is_empty() {
+                p.push(format!("{w}: no servers"));
+            }
+            for u in &s.servers {
+                let (host, has_path) = u.host();
+                if has_path {
+                    p.push(format!("{w}: {u} must end after the host or port"));
+                }
+                let own = host.parse().is_ok_and(|a: Ipv4Addr| {
+                    a.is_loopback()
+                        || a.is_unspecified()
+                        || self.tunnels.iter().any(|t| t.address.addr == a)
+                        || self.interfaces.iter().any(|i| i.owns(a))
+                });
+                if own || host.eq_ignore_ascii_case("localhost") {
+                    p.push(format!("{w}: {u} is this firewall"));
+                }
+            }
+            if s.requests_per_second == Some(0) {
+                p.push(format!("{w}: the limit must be 1 or higher"));
+            }
+            known(&w, [(&s.access, addresses)], p);
+            let ids = expand(s.access.ids(), &self.address_groups);
+            for a in self.addresses.iter().filter(|a| ids.contains(&a.id) && matches!(a.value, AddressValue::Mac(_))) {
+                p.push(format!("{w}: address \"{}\" is a MAC, which does not work here", a.name));
+            }
+            let own = self.certificates.iter().find(|x| x.id == s.certificate);
+            if own.is_none() && ![ACME, PLAIN].contains(&s.certificate.to_string().as_str()) {
+                p.push(format!("{w}: unknown certificate {}", s.certificate));
+            }
+            for h in &s.hosts {
+                let h = h.to_string().to_lowercase();
+                if let Some(x) = own.filter(|x| tls::certificate_key_id(&x.chain).is_ok() && !tls::is_for(&x.chain, &h)) {
+                    p.push(format!("{w}: certificate \"{}\" is not for {h}", x.name));
+                }
+                if !s.disabled
+                    && let Some(other) = taken.insert((h.clone(), &s.path), &s.name)
+                {
+                    p.push(format!("{w}: \"{other}\" has {h} as well"));
+                }
+            }
         }
     }
 
@@ -595,7 +680,7 @@ mod tests {
         assert_eq!(with(json!({}), &["10.8.0.2/32", "10.2.0.0/16"]).problems(), Vec::<String>::new());
         for (tunnel, networks, want) in [
             (json!({"zone": "x"}), &["10.8.0.2/32"][..], "tunnel wg0: unknown zone x"),
-            (json!({"port": 53}), &["10.8.0.2/32"], "tunnel wg0: the port must be 1024 or higher, and not 3780"),
+            (json!({"port": 53}), &["10.8.0.2/32"], "tunnel wg0: the port must be 1024 or higher, and not 3780 or 10443"),
             (json!({"address": "10.1.0.7/16"}), &["10.8.0.2/32"], "tunnel wg0: network overlaps interface eth1"),
             (json!({"allow": ["dhcp"]}), &["10.8.0.2/32"], "tunnel wg0: DHCP does not work in tunnels"),
             (json!({"name": "wg1"}), &["10.9.0.0/24"], "peer \"a\": unknown tunnel wg0"),

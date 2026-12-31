@@ -206,6 +206,46 @@ export const sections: Record<string, Section> = {
       { key: "max_devices", label: "Devices per person", type: "number", required: true },
     ],
   },
+  sites: {
+    tab: "Sites",
+    title: "Web sites",
+    area: "network",
+    id: true,
+    fresh: { certificate: "acme", access: ["any"], hsts: false },
+    fields: [
+      name,
+      disabled,
+      { key: "hosts", label: "Host names", type: "lines", required: true, hint: "One per line, such as www.example.com. Their DNS entries must lead to this firewall." },
+      { key: "path", label: "Path", type: "text", detail: true, hint: "Only what starts with it, such as /app. Empty: everything. The longest match wins." },
+      { key: "servers", label: "Servers", type: "lines", required: true, hint: "One per line, such as http://10.0.0.5:8080. Requests are spread over all of them." },
+      { key: "any_server_certificate", label: "Do not check servers", type: "flag", detail: true, hint: "For servers with https and a certificate of their own." },
+      { key: "health_path", label: "Health check", type: "text", detail: true, hint: "Path that is asked every 5 seconds, such as /health. Servers that do not answer well get no requests." },
+      { key: "certificate", label: "Certificate", type: "pick", options: () => [["acme", "Automatic (ACME)"], ...named("certificates")(), ["http", "None, without encryption"]] },
+      { key: "access", label: "Allowed clients", type: "many", options: addresses, any: true },
+      { key: "requests_per_second", label: "Requests per second", type: "number", detail: true, hint: "For each client address, twice as many for a moment. Empty: no limit." },
+      { key: "login_url", label: "Login check", type: "text", detail: true, hint: "Is asked about each request (forward auth). For authentik: http://10.0.0.9:9000/outpost.goauthentik.io/auth/traefik. Add another site with the path /outpost.goauthentik.io for its login pages." },
+      { key: "hsts", label: "Only encrypted (HSTS)", type: "flag", detail: true, hint: "Browsers then refuse this site without encryption for a year." },
+    ],
+  },
+  certificates: {
+    tab: "Sites",
+    title: "Certificates",
+    area: "network",
+    id: true,
+    fresh: {},
+    fields: [name, { key: "chain", label: "Certificate", type: "block", required: true, detail: true, hint: "In PEM form, followed by the certificates of the authorities in between. Add the private key below the list." }],
+  },
+  proxy: {
+    tab: "Sites",
+    title: "Settings",
+    area: "network",
+    fields: [
+      { key: "interfaces", label: "Interfaces", type: "many", options: () => [...items("interfaces"), ...items("tunnels")].filter((i) => i.zone).map((i): Option => [i.name, i.name]), hint: "Ports 80 and 443 of their addresses lead to the web sites. An interface that allows “https” for this web interface cannot be used." },
+      { key: "acme_email", label: "Mail address for ACME", type: "text", hint: "The authority may write here about your certificates." },
+      { key: "acme_server", label: "ACME server", type: "text", hint: "Empty: Let's Encrypt. By using automatic certificates you accept the terms of the authority. It must reach this firewall on port 80." },
+      { key: "acme_ca", label: "CA of the ACME server", type: "block", hint: "In PEM form, for an authority of your own." },
+    ],
+  },
   zones: { tab: "Network", title: "Zones", area: "network", id: true, fresh: {}, fields: [name] },
   routes: {
     tab: "Network",
@@ -341,7 +381,7 @@ export const sections: Record<string, Section> = {
   },
 };
 
-export const tabs = ["Monitor", "Policies", "Objects", "Network", "Device"];
+export const tabs = ["Monitor", "Policies", "Objects", "Network", "Sites", "Device"];
 /** Pages that are not part of the candidate. */
 export const otherPages: Record<string, { tab: string; title: string; superuser?: boolean }> = {
   traffic: { tab: "Monitor", title: "Traffic" },

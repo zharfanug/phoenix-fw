@@ -10,7 +10,7 @@ use crate::{
     api::App,
     ha, leases,
     model::Config,
-    release,
+    proxy, release,
     store::{Apply, Store, Version, now},
     syslog::Severity,
     tls,
@@ -50,6 +50,9 @@ pub struct Report {
     pub accounts: (u64, u64),
     /// Hash of the DHCP leases.
     pub leases: String,
+    /// Hash of the certificates from ACME.
+    #[serde(default)]
+    pub acme: String,
 }
 
 /// The answer has only what is newer than what the question reported.
@@ -60,6 +63,8 @@ pub struct Answer {
     version: Option<Value>,
     accounts: Option<Shared>,
     leases: Option<String>,
+    #[serde(default)]
+    acme: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -174,6 +179,7 @@ fn report<A: Apply>(app: &App<A>, store: Option<&mut Store<A>>, config: &Config,
         version,
         accounts: revision,
         leases: hex(&hash(leases)),
+        acme: hex(&hash(&proxy::acme_store())),
     })
 }
 
@@ -209,7 +215,8 @@ pub fn answer<A: Apply>(app: &App<A>, theirs: &Report) -> Result<Answer, String>
     drop(store);
     let shared = (report.accounts > theirs.accounts).then(|| lock(&app.accounts).shared().map_err(|e| e.to_string()));
     let leases = (report.active && !kea.is_empty() && report.leases != theirs.leases).then_some(kea);
-    Ok(Answer { report, version, accounts: shared.transpose()?, leases })
+    let acme = Some(proxy::acme_store()).filter(|a| report.active && !a.is_empty() && hex(&hash(a)) != theirs.acme);
+    Ok(Answer { report, version, accounts: shared.transpose()?, leases, acme })
 }
 
 /// A code with which another firewall can join for some minutes.
@@ -427,6 +434,9 @@ fn take<A: Apply>(app: &App<A>, m: &mut Memory, a: Answer, mine: &Report) -> Res
     }
     if let Some(text) = a.leases.as_ref().filter(|_| !mine.active) {
         lock(&app.store).system().import_leases(text)?;
+    }
+    if let Some(text) = a.acme.as_ref().filter(|_| !mine.active) {
+        lock(&app.store).system().import_acme(text)?;
     }
     let id = a.report.version.unwrap_or_default();
     let Some(v) = a.version.filter(|_| m.failed.is_none_or(|(old, at)| old != id || at + RETRY <= now())) else {

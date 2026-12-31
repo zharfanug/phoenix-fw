@@ -19,6 +19,7 @@ pub mod netlink;
 pub mod nft;
 pub mod ospf;
 pub mod pair;
+pub mod proxy;
 pub mod release;
 pub mod store;
 pub mod syslog;

@@ -125,11 +125,12 @@ in
       "net.netfilter.nf_conntrack_tcp_loose" = false;
     };
 
-    users.groups = { kea = { }; unbound = { }; chrony = { }; frr = { }; frrvty = { }; };
+    users.groups = { kea = { }; unbound = { }; chrony = { }; frr = { }; frrvty = { }; traefik = { }; };
     users.users = {
       kea = { isSystemUser = true; group = "kea"; };
       unbound = { isSystemUser = true; group = "unbound"; };
       chrony = { isSystemUser = true; group = "chrony"; };
+      traefik = { isSystemUser = true; group = "traefik"; };
       frr = { isSystemUser = true; group = "frr"; extraGroups = [ "frrvty" ]; };
       # phoenixd sets the password at first boot.
       admin = { isNormalUser = true; extraGroups = [ "wheel" ]; };
@@ -154,6 +155,7 @@ in
       "d /var/lib/frr 0750 frr frr -"
       "d /var/lib/kea 0750 kea kea -"
       "d /run/phoenix-kea 0750 kea kea -"
+      "d /var/lib/phoenix-traefik 0700 traefik traefik -"
       "d /var/lib/chrony 0750 chrony chrony -"
       "d /run/phoenix-unbound 0750 unbound unbound -"
       "d /var/lib/unbound 0750 unbound unbound -"
@@ -270,6 +272,14 @@ in
       phoenix-ospfd = lib.recursiveUpdate (routing "ospfd" "OSPF" "-f /run/phoenix/ospfd.conf") {
         after = [ "network.target" "phoenix-zebra.service" ];
         bindsTo = [ "phoenix-zebra.service" ];
+      };
+
+      phoenix-traefik = service {
+        description = "Publishes web sites";
+        command = "${pkgs.traefik}/bin/traefik --configFile=/run/phoenix/traefik.yaml";
+        user = "traefik";
+        capabilities = [ ];
+        writable = [ "/var/lib/phoenix-traefik" ];
       };
 
       phoenix-chrony = service {

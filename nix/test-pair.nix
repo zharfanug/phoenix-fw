@@ -4,7 +4,7 @@
 #   client (DHCP) --- eth1 [fw1, fw2] eth2 --- 198.51.100.2 server
 #                 eth3: link between them, eth4: management
 { common }:
-{ lib, ... }:
+{ lib, pkgs, ... }:
 let
   # Sends a line each time it gets one, and tells how often on the same connection.
   talk = ''
@@ -43,13 +43,15 @@ in
       environment.systemPackages = [ pkgs.python3 pkgs.dnsutils ];
     };
     server = { pkgs, ... }: {
+      imports = [ common.acme ];
       virtualisation.vlans = [ 2 ];
       virtualisation.memorySize = 512;
       networking.interfaces = lib.mkForce {
         eth1.ipv4.addresses = [{ address = "198.51.100.2"; prefixLength = 24; }];
       };
       networking.firewall.enable = false;
-      environment.systemPackages = [ pkgs.wireguard-tools ];
+      environment.systemPackages = [ pkgs.wireguard-tools pkgs.openssl ];
+      services.caddy = { enable = true; virtualHosts."http://:8080".extraConfig = "respond hello"; };
       services.frr.ospfd.enable = true;
       services.frr.config = ''
         interface eth1
@@ -143,6 +145,16 @@ in
         assert words in out, out
 
 
+    def shown():
+        """Which certificate the site has now."""
+        out = server.wait_until_succeeds(
+            "openssl s_client -connect 198.51.100.1:443 -servername www.example.com < /dev/null 2>/dev/null | openssl x509 -noout -serial -issuer", timeout=60
+        )
+        assert "Pebble" in out, out
+        assert server.succeed("curl -sk --resolve www.example.com:443:198.51.100.1 https://www.example.com/") == "hello"
+        return out
+
+
     start_all()
     server.wait_for_unit("echo.service")
     server.succeed("ip addr add 10.60.0.1/32 dev lo; ip route add blackhole 10.60.0.0/24")
@@ -168,6 +180,8 @@ in
         c["routes"] = [{"destination": "203.0.113.0/24", "gateway": "198.51.100.254"}]
         c["dhcp"] = [{"interface": "eth1", "ranges": ["10.1.0.100-10.1.0.150"], "domain": "lan.example.com", "register_names": True}]
         c["policy"] = [{"id": "all", "name": "All", "from": ["lan"], "to": ["wan", "vpn"], "source": ANY, "destination": ANY, "services": ANY, "action": "allow", "log": True}]
+        c["proxy"] = {"interfaces": ["eth2"], "acme_server": "https://198.51.100.2:14000/dir", "acme_ca": open("${common.acmeCertificate pkgs}/acme.pem").read()}
+        c["sites"] = [{"id": "www", "name": "WWW", "hosts": ["www.example.com"], "servers": ["http://198.51.100.2:8080"], "certificate": "acme"}]
         c["nat"] = [{"id": "out", "name": "Out", "from": ["lan"], "to": ["wan"], "source": ANY, "destination": ANY, "services": ANY, "snat": "interface"}]
 
     with subtest("the first one works alone"):
@@ -218,6 +232,10 @@ in
         fw2.wait_until_succeeds("grep 10.1.0.1 /var/lib/kea/dhcp4.leases", timeout=10)
         assert ask(fw1, "GET", "leases") == ask(fw2, "GET", "leases")
         assert ask(fw2, "GET", "vpn")["public_key"] == key
+        certificate = shown()
+        fw2.fail("systemctl is-active phoenix-traefik")
+        serial = "sha256sum < /var/lib/phoenix-traefik/acme.json"
+        fw2.wait_until_succeeds(f"test \"$({serial})\" = '{fw1.succeed(serial).strip()}'", timeout=10)
         # Would leave two active ones.
         config, tag = api("GET", "candidate", machine=fw1)
         config["ha"] = {}
@@ -236,6 +254,8 @@ in
         wait_active(fw2)
         wait_standby(fw1)
         still_talks("suspended")
+        assert shown() == certificate, "it was copied, not made again"
+        fw1.fail("systemctl is-active phoenix-traefik")
         ask(fw1, "POST", "ha/suspend", {"suspended": False})
         time.sleep(5)
         wait_active(fw2, timeout=1)
@@ -256,6 +276,7 @@ in
         wait_active(fw1)
         print(f"took over after {time.monotonic() - start:.1f} s")
         still_talks("crash")
+        assert shown() == certificate
         fw1.wait_until_succeeds("systemctl is-active phoenix-kea", timeout=10)
         # The client gets the same address from the other one.
         client.succeed("networkctl renew eth1; networkctl reconfigure eth1")

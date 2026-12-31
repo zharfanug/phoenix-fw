@@ -6,6 +6,7 @@
 use crate::{
     apps::{Classes, FROM_CLIENT, FROM_SERVER},
     model::*,
+    proxy,
 };
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
@@ -112,6 +113,11 @@ impl Renderer<'_> {
                     rule(o, &format!("{from} udp dport {SESSION_PORT} accept"));
                 }
             }
+        }
+        if proxy::is_on(self.c) {
+            // Only what came to ports 80 and 443.
+            let on = format!("iifname {} ct status dnat", nics(&self.c.proxy.interfaces));
+            rule(o, &format!("{on} meta l4proto {{ tcp, udp }} th dport {{ {}, {} }} accept", proxy::HTTP, proxy::HTTPS));
         }
         for t in &self.c.tunnels {
             rule(o, &format!("udp dport {} accept", t.port));
@@ -236,6 +242,11 @@ impl Renderer<'_> {
             for m in self.matches(&x.from, &Match::Any, &x.source, &x.destination, &x.services) {
                 rule(o, &format!("{m}dnat to {to}{port}"));
             }
+        }
+        if proxy::is_on(self.c) {
+            let on = format!("iifname {} fib daddr type local", nics(&self.c.proxy.interfaces));
+            rule(o, &format!("{on} tcp dport 80 redirect to :{}", proxy::HTTP));
+            rule(o, &format!("{on} meta l4proto {{ tcp, udp }} th dport 443 redirect to :{}", proxy::HTTPS));
         }
         line(o, format_args!("}}"));
         line(o, format_args!("chain postrouting {{\n\t\ttype nat hook postrouting priority srcnat;"));

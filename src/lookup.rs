@@ -2,7 +2,7 @@
 //! anything. It follows the ruleset that [`crate::nft`] writes, and
 //! `tests/packets.rs` compares the two with real packets.
 
-use crate::{apps::Known, devices, model::*, nft::expand};
+use crate::{apps::Known, devices, model::*, nft::expand, proxy};
 use serde::Serialize;
 use std::{
     collections::{BTreeSet, HashMap},
@@ -184,6 +184,10 @@ impl Lookup<'_> {
 
     fn reaches_firewall(&self, nic: &str, port: Option<u16>) -> bool {
         let Some(i) = self.c.ports().find(|i| i.name.to_string() == nic) else { return false };
+        let web = [(Protocol::Tcp, Some(80)), (Protocol::Tcp, Some(443)), (Protocol::Udp, Some(443))].contains(&(self.q.protocol, port));
+        if web && proxy::is_on(self.c) && self.c.proxy.interfaces.contains(&i.name) {
+            return true;
+        }
         i.allow.iter().any(|s| match s {
             LocalService::Ping => self.q.protocol == Protocol::Icmp,
             LocalService::Https => (self.q.protocol, port) == (Protocol::Tcp, Some(443)),

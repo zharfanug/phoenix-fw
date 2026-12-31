@@ -11,6 +11,7 @@
   import Commit from "./pages/Commit.svelte";
   import Form from "./pages/Form.svelte";
   import Health from "./pages/Health.svelte";
+  import Keys from "./pages/Keys.svelte";
   import Leases from "./pages/Leases.svelte";
   import List from "./pages/List.svelte";
   import Login from "./pages/Login.svelte";
@@ -113,7 +114,8 @@
         {:else if page === "releases"}<Releases />
         {:else if page === "admins"}<Admins />
         {:else if page === "audit"}<Audit />
-        {:else if page === "dns" || page === "app_id" || page === "portal" || page === "device" || page === "syslog"}<Form {page} />
+        {:else if page === "dns" || page === "app_id" || page === "proxy" || page === "portal" || page === "device" || page === "syslog"}<Form {page} />
+        {:else if page === "certificates"}<List {page} /><Keys />
         {:else if page === "ha"}<Form {page} /><Pair />
         {:else if page === "ospf"}<Form {page} />{#if session.me.rights.superuser}<OspfPassword />{/if}
         {:else if page === "ldap"}<Form {page} />{#if session.me.rights.superuser}<Directory />{/if}

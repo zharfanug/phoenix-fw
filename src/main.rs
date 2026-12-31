@@ -14,7 +14,7 @@ use phoenixd::{
     model::Config,
     nft::{self, Live},
     pair::{self, Memory},
-    release,
+    proxy, release,
     store::{Apply, Store, now},
     syslog::{Forwarder, Severity},
     system::{self, System},
@@ -295,6 +295,7 @@ fn look(app: &App<System>, c: &Config, active: bool, error: Option<&str>) {
     let stopped = system::stopped(c, active).unwrap_or_default();
     let mut troubles = health::troubles(c, active, &Reading::take(c, &app.data), &adapters, &stopped, &app.syslog.status());
     troubles.extend(lock(&app.pair).status.troubles());
+    troubles.extend(proxy::troubles(c, active, &proxy::acme_store(), now()));
     // Without the details, which may change each time.
     troubles.extend(error.and_then(|e| Some(e.split_once(':')?.0.to_string())));
     let (raised, over) = lock(&app.alerts).update(now(), &troubles);
