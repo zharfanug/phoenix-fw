@@ -68,6 +68,7 @@ impl Firewall {
             accounts: accounts.into(),
             data: dir.path().into(),
             syslog: Arc::default(),
+            mailer: Default::default(),
             alerts: Mutex::default(),
             pair: Mutex::default(),
         });

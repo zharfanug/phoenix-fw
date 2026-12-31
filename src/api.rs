@@ -11,6 +11,7 @@ use crate::{
     leases,
     logs::{self, Filter},
     lookup::{self, Question},
+    mail::{self, Mailer},
     model::{Certificate, Cidr, Config, HostPort, Protocol, PublicKey},
     pair::{self, Pair},
     proxy, release,
@@ -59,6 +60,7 @@ pub struct App<A> {
     /// Directory of the databases.
     pub data: PathBuf,
     pub syslog: Arc<Forwarder>,
+    pub mailer: Mailer,
     pub alerts: Mutex<Alerts>,
     pub pair: Mutex<Pair>,
 }
@@ -312,6 +314,8 @@ pub fn router<A: Apply + Send + 'static>(app: Arc<App<A>>) -> Router {
         .route("/mfa/{name}", delete(delete_mfa::<A>))
         .route("/ldap/password", get(has_bind_password::<A>).put(set_bind_password::<A>))
         .route("/ldap/test", post(test_ldap::<A>))
+        .route("/email/password", get(has_mail_password::<A>).put(set_mail_password::<A>))
+        .route("/email/test", post(test_email::<A>))
         .route("/tokens", get(tokens::<A>))
         .route("/tokens/{name}", delete(delete_token::<A>).put(set_token::<A>))
         .route("/audit", get(audit_log::<A>))
@@ -338,7 +342,7 @@ pub fn router<A: Apply + Send + 'static>(app: Arc<App<A>>) -> Router {
 /// Changes made on the standby firewall of a pair would be lost, so only what
 /// concerns that machine itself is allowed there.
 async fn only_on_active<A: Send + 'static>(State(app): Ctx<A>, request: Request, next: Next) -> Response {
-    const OWN: [&str; 7] = ["/login", "/logout", "/ldap/test", "/releases", "/restart", "/ha", "/commit/confirm"];
+    const OWN: [&str; 8] = ["/login", "/logout", "/ldap/test", "/email/test", "/releases", "/restart", "/ha", "/commit/confirm"];
     let path = request.uri().path();
     let path = path.strip_prefix("/api/v1").unwrap_or(path);
     let own = OWN.iter().any(|p| path.strip_prefix(p).is_some_and(|rest| rest.is_empty() || rest.starts_with('/')));
@@ -671,6 +675,30 @@ async fn set_password_of<A: Apply + Send + 'static>(
 
 async fn set_bind_password<A: Apply + Send + 'static>(State(app): Ctx<A>, admin: Admin, body: Body<BindPassword>) -> Reply {
     set_password_of(app, admin, body, Service::Ldap, "set LDAP password").await
+}
+
+async fn has_mail_password<A: Apply + Send + 'static>(State(app): Ctx<A>, admin: Admin) -> Reply {
+    admin.superuser()?;
+    blocking(&app, |app| ok(json!({"set": !lock(&app.accounts).password_of(Service::Email)?.is_empty()}))).await
+}
+
+async fn set_mail_password<A: Apply + Send + 'static>(State(app): Ctx<A>, admin: Admin, body: Body<BindPassword>) -> Reply {
+    set_password_of(app, admin, body, Service::Email, "set email password").await
+}
+
+async fn test_email<A: Apply + Send + 'static>(State(app): Ctx<A>, admin: Admin) -> Reply {
+    admin.superuser()?;
+    blocking(&app, move |app| {
+        admin.audit(app, "test email", "")?;
+        let c = lock(&app.store).candidate()?;
+        if let Some(e) = c.problems().into_iter().find(|p| p.starts_with("email")) {
+            return Err(refused(e));
+        }
+        let password = lock(&app.accounts).password_of(Service::Email)?;
+        let result = mail::send(&c.email, &password, &c.hostname.to_string(), "Test", "This is a test of the alerts by email.");
+        ok(result.map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, e))?)
+    })
+    .await
 }
 
 async fn set_ospf_password<A: Apply + Send + 'static>(State(app): Ctx<A>, admin: Admin, body: Body<BindPassword>) -> Reply {
@@ -1431,6 +1459,7 @@ mod tests {
             accounts: a.into(),
             data: dir.path().into(),
             syslog: Arc::default(),
+            mailer: Mailer::default(),
             alerts: Mutex::default(),
             pair: Mutex::default(),
         }));
@@ -1466,6 +1495,7 @@ mod tests {
             accounts: a.into(),
             data: dir.path().into(),
             syslog: Arc::default(),
+            mailer: Mailer::default(),
             alerts: Mutex::default(),
             pair: Mutex::default(),
         });
@@ -1538,6 +1568,7 @@ mod tests {
             accounts: a.into(),
             data: dir.path().into(),
             syslog: Arc::default(),
+            mailer: Mailer::default(),
             alerts: Mutex::default(),
             pair: Mutex::default(),
         });
@@ -1571,6 +1602,7 @@ mod tests {
             ("PUT", "me/password"),
             ("POST", "me/mfa"),
             ("PUT", "ldap/password"),
+            ("PUT", "email/password"),
         ] {
             let e = root.expect(409, method, path, json!({})).await;
             assert!(e["error"].as_str().unwrap().ends_with("make changes on fw2"), "{e}");
@@ -1603,6 +1635,7 @@ mod tests {
             accounts: a.into(),
             data: dir.path().into(),
             syslog: Arc::default(),
+            mailer: Mailer::default(),
             alerts: Mutex::default(),
             pair: Mutex::default(),
         }));
@@ -1730,6 +1763,9 @@ mod tests {
             ("GET", "ldap/password", Value::Null),
             ("PUT", "ldap/password", json!({"password": "x"})),
             ("POST", "ldap/test", json!({"user": "x"})),
+            ("GET", "email/password", Value::Null),
+            ("PUT", "email/password", json!({"password": "x"})),
+            ("POST", "email/test", json!({})),
             ("GET", "mfa", Value::Null),
             ("DELETE", "mfa/root", Value::Null),
         ] {

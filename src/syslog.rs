@@ -236,7 +236,7 @@ impl Link {
 }
 
 /// UTC in the form of RFC 3339.
-fn timestamp(seconds: u64) -> String {
+pub fn timestamp(seconds: u64) -> String {
     let (days, s) = (seconds / 86400, seconds % 86400);
     // Years start in March here, so the leap day comes last. An era is 400 years.
     let z = days + 719_468;

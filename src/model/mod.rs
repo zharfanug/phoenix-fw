@@ -31,6 +31,8 @@ pub struct Config {
     #[serde(default)]
     pub syslog: Syslog,
     #[serde(default)]
+    pub email: Mail,
+    #[serde(default)]
     pub ha: Ha,
     #[serde(default)]
     pub zones: Vec<Zone>,
@@ -89,6 +91,7 @@ impl Config {
             ldap: Ldap::default(),
             ldap_groups: vec![],
             syslog: Syslog::default(),
+            email: Mail::default(),
             ha: Ha::default(),
             zones: vec![],
             interfaces: vec![],
@@ -210,6 +213,33 @@ pub enum LdapTls {
 pub struct LdapGroup {
     pub group: Dn,
     pub role: Id,
+}
+
+/// Who gets alerts by email. Off without a server.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Mail {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub server: Option<HostPort>,
+    pub security: MailSecurity,
+    /// Certificates in PEM form that sign the server. Empty: public ones.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub ca: String,
+    /// Empty: no login.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub user: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from: Option<Email>,
+    pub to: Vec<Email>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MailSecurity {
+    #[default]
+    Starttls,
+    Tls,
+    None,
 }
 
 /// Servers that get a copy of the audit log and the alerts. Each gets everything.

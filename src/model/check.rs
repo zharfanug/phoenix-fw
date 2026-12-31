@@ -49,6 +49,7 @@ impl Config {
         {
             p.push(format!("syslog: the CA certificate is not valid: {e}"));
         }
+        self.check_email(&mut p);
         self.check_interfaces(&zones, &mut p);
         self.check_ha(&mut p);
         self.check_tunnels(&zones, &mut p);
@@ -290,6 +291,24 @@ impl Config {
         }
         for n in self.portal.networks.iter().filter(|n| **n != n.network()) {
             p.push(format!("VPN portal: did you mean {}?", n.network()));
+        }
+    }
+
+    fn check_email(&self, p: &mut Vec<String>) {
+        let e = &self.email;
+        if e.server.is_some() && (e.from.is_none() || e.to.is_empty()) {
+            p.push("email: a sender and a recipient are needed".into());
+        }
+        if !e.user.is_empty() && e.security == MailSecurity::None {
+            p.push("email: a login needs encryption".into());
+        }
+        if e.user.contains(char::is_control) {
+            p.push("email: the user name is not valid".into());
+        }
+        if !e.ca.is_empty()
+            && let Err(x) = tls::read_ca(&e.ca)
+        {
+            p.push(format!("email: the CA certificate is not valid: {x}"));
         }
     }
 

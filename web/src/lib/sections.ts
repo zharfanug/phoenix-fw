@@ -383,6 +383,20 @@ export const sections: Record<string, Section> = {
       { key: "role", label: "Role", type: "pick", options: () => [["superuser", "superuser"], ["readonly", "readonly"], vpnRole, ...named("roles")()] },
     ],
   },
+  email: {
+    tab: "Device",
+    title: "Email",
+    area: "device",
+    superuser: true,
+    fields: [
+      { key: "server", label: "Mail server", type: "text", hint: "smtp.example.com or smtp.example.com:2525. It gets a message when an alert begins and when it is over. Empty: off." },
+      { key: "security", label: "Encryption", type: "pick", options: () => [["starttls", "StartTLS"], ["tls", "TLS"], ["none", "none"]], hint: "The usual port is 587 with StartTLS, 465 with TLS, or 25 without." },
+      { key: "ca", label: "CA certificate", type: "block", hint: "PEM text. Empty: public certificate authorities." },
+      { key: "user", label: "User name", type: "text", hint: "Empty: no login." },
+      { key: "from", label: "Sender", type: "text", hint: "firewall@example.com" },
+      { key: "to", label: "Recipients", type: "lines", hint: "One address per line." },
+    ],
+  },
   syslog: {
     tab: "Device",
     title: "Syslog",

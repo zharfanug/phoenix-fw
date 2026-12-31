@@ -15,6 +15,7 @@ pub mod health;
 pub mod leases;
 pub mod logs;
 pub mod lookup;
+pub mod mail;
 pub mod model;
 pub mod netlink;
 pub mod nft;

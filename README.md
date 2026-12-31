@@ -12,7 +12,7 @@ Status: early development, not ready for production.
 - Every version is kept and can be loaded, downloaded and restored
 - Traffic log with search, session count per rule, policy test, packet capture
 - Administrators from LDAP (FreeIPA, Active Directory) by group, login codes (TOTP)
-- Alerts, syslog forwarding (UDP, TCP, TLS), metrics for Prometheus
+- Alerts, also by email, syslog forwarding (UDP, TCP, TLS), metrics for Prometheus
 - Two firewalls as a pair: when one fails, the other goes on with the same sessions
 - Rules by application and web category (App-ID), without decryption
 - Web sites published through a reverse proxy, with automatic certificates (ACME)
@@ -191,6 +191,10 @@ put its public half in that file, and build your images with it:
 `https://<firewall>/api/v1/metrics` serves Prometheus. Create an API token with the
 role `readonly` and use it as bearer token. Syslog servers are set under Device >
 Syslog; messages follow RFC 5424 with JSON as text.
+
+Device > Email sends a message when an alert begins and when it is over. While the mail
+server does not answer, alerts wait and then arrive together. In a pair, each firewall
+sends its own.
 
 ## Locked out?
 Log in on the console as `admin` and run `sudo phoenixd reset-admin`. It prints a

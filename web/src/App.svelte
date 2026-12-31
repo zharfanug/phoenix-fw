@@ -11,6 +11,7 @@
   import Capture from "./pages/Capture.svelte";
   import Commit from "./pages/Commit.svelte";
   import Form from "./pages/Form.svelte";
+  import Mail from "./pages/Mail.svelte";
   import Health from "./pages/Health.svelte";
   import Keys from "./pages/Keys.svelte";
   import Leases from "./pages/Leases.svelte";
@@ -122,6 +123,7 @@
         {:else if page === "certificates"}<List {page} /><Keys />
         {:else if page === "ha"}<Form {page} /><Pair />
         {:else if page === "ospf"}<Form {page} />{#if session.me.rights.superuser}<OspfPassword />{/if}
+        {:else if page === "email"}<Form {page} />{#if session.me.rights.superuser}<Mail />{/if}
         {:else if page === "ldap"}<Form {page} />{#if session.me.rights.superuser}<Directory />{/if}
         {:else}<List {page} />{/if}
       {/key}

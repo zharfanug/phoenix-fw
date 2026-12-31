@@ -93,6 +93,8 @@ pub enum Service {
     /// The account that searches the directory.
     Ldap,
     Ospf,
+    /// The login at the mail server.
+    Email,
 }
 
 impl Service {
@@ -100,6 +102,7 @@ impl Service {
         match self {
             Service::Ldap => "ldap",
             Service::Ospf => "ospf",
+            Service::Email => "email",
         }
     }
 }

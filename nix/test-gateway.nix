@@ -38,6 +38,16 @@
           locations."/".return = "200 $remote_addr";
         };
       };
+      services.postfix = {
+        enable = true;
+        settings.main = {
+          myhostname = "mail.example.com";
+          mydestination = [ "example.com" ];
+          mynetworks = [ "198.51.100.0/24" ];
+          home_mailbox = "Maildir/";
+        };
+      };
+      users.users.ops.isNormalUser = true;
       services.rsyslogd = {
         enable = true;
         defaultConfig = ''
@@ -107,6 +117,7 @@
 
     with subtest("syslog, alerts and metrics"):
         def send_logs(c):
+            c["email"] = {"server": "198.51.100.2", "security": "none", "from": "fw@example.com", "to": ["ops@example.com"]}
             c["syslog"] = {"servers": ["198.51.100.2"], "transport": "tcp", "traffic": True}
 
         def health():
@@ -143,6 +154,21 @@
         received('"alert"', "phoenix-kea is not running")
         firewall.succeed("systemctl start phoenix-kea")
         received('"alert over"', "phoenix-kea is not running", timeout=60)
+
+    with subtest("alerts by email"):
+        api("POST", "email/test", {})
+        server.wait_until_succeeds("ls /home/ops/Maildir/new | grep .", timeout=20)
+        read = "for f in /home/ops/Maildir/new/*; do sed '1,/^$/d' $f | base64 -d; done"
+        server.wait_until_succeeds(f"({read}) | grep 'This is a test'", timeout=10)
+        server.succeed(f"({read}) | grep 'Z  service phoenix-kea is not running'")
+        server.wait_until_succeeds(f"({read}) | grep 'over: service phoenix-kea is not running'", timeout=20)
+        server.succeed("systemctl stop postfix")
+        firewall.succeed("systemctl stop phoenix-kea")
+        firewall.wait_until_succeeds("curl -sSkf -b /tmp/jar https://127.0.0.1/api/v1/health | grep 'cannot be sent by email'", timeout=90)
+        server.succeed("rm /home/ops/Maildir/new/*; systemctl start postfix")
+        firewall.succeed("systemctl start phoenix-kea")
+        server.wait_until_succeeds(f"({read}) | grep 'Z  service phoenix-kea is not running'", timeout=120)
+        firewall.wait_until_fails("curl -sSkf -b /tmp/jar https://127.0.0.1/api/v1/health | grep 'cannot be sent by email'", timeout=60)
 
     with subtest("policy test and packet capture"):
         address = client.succeed("ip -4 -o addr show eth1").split("inet ")[1].split("/")[0]

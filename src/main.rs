@@ -12,6 +12,7 @@ use phoenixd::{
     guard,
     health::{self, Alerts, Reading},
     logs::{self, Names},
+    mail::Mailer,
     model::Config,
     nft::{self, Live},
     pair::{self, Memory},
@@ -110,6 +111,7 @@ async fn serve() -> Res {
         accounts: accounts.into(),
         data: data.into(),
         syslog,
+        mailer: Mailer::default(),
         alerts: Alerts::default().into(),
         pair: Mutex::default(),
     });
@@ -353,8 +355,15 @@ fn look(app: &App<System>, c: &Config, active: bool, error: Option<&str>) {
     troubles.extend(proxy::troubles(c, active, &proxy::acme_store(), now()));
     // Without the details, which may change each time.
     troubles.extend(error.and_then(|e| Some(e.split_once(':')?.0.to_string())));
+    if app.mailer.error().is_some() {
+        troubles.insert("alerts cannot be sent by email".into());
+    }
     let (raised, over) = lock(&app.alerts).update(now(), &troubles);
     let mut accounts = lock(&app.accounts);
+    if let Ok(password) = accounts.password_of(accounts::Service::Email) {
+        app.mailer.configure(c, &password);
+    }
+    app.mailer.send(now(), raised.iter().cloned().chain(over.iter().map(|t| format!("over: {t}"))));
     let raised = raised.iter().map(|t| (Severity::Warning, "alert", t));
     for (severity, action, text) in raised.chain(over.iter().map(|t| (Severity::Notice, "alert over", t))) {
         if let Err(e) = accounts.event(severity, action, text) {
