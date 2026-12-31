@@ -126,6 +126,22 @@ in
             client.fail(f"curl -sk --max-time 2 telnet://198.51.100.1:{port} < /dev/null")
         firewall.succeed("curl -skf -b /tmp/jar https://127.0.0.1/api/v1/hits")
 
+    def requests(query):
+        time.sleep(2)
+        return api("GET", f"requests?{query}")[0]
+
+    with subtest("the request log"):
+        got = requests("host=www.example.com&path=/a&limit=1")[0]
+        assert (got["site"], got["status"], got["client"], got["server"]) == ("www", 301, "198.51.100.2", ""), got
+        assert requests("site=plain&status=2")[0]["server"] == "10.1.0.2:8081"
+        assert requests("status=404")[0]["site"] == ""
+        # A large file is replaced, and nothing is lost.
+        firewall.succeed("head -c 60000000 /dev/zero | tr '\\0' 'x' | fold -w 1000 >> /var/log/phoenix-traefik/access.log")
+        firewall.wait_until_succeeds("test -e /var/log/phoenix-traefik/access.log.1 && test $(stat -c %s /var/log/phoenix-traefik/access.log) -lt 1000000", timeout=60)
+        get("http://plain.example.com/after")
+        assert requests("path=/after")[0]["status"] == 200
+        firewall.succeed("rm /var/log/phoenix-traefik/access.log.1; test $(stat -c %a /var/log/phoenix-traefik/access.log) = 640")
+
     with subtest("an own certificate needs its key"):
         def own(c):
             c["certificates"] = [{"id": "own", "name": "Own", "chain": OWN}]

@@ -82,10 +82,15 @@ pub fn ends(pem: &str) -> Option<u64> {
     };
     let n = |at: usize, len: usize| text.get(at..at + len)?.parse::<u64>().ok();
     let (year, month, day) = (n(0, 4)?, n(4, 2)?, n(6, 2)?);
+    let days = days(year, month, day)?;
+    Some(((days * 24 + n(8, 2)?) * 60 + n(10, 2)?) * 60 + n(12, 2)?)
+}
+
+/// From 1970 to this day.
+pub fn days(year: u64, month: u64, day: u64) -> Option<u64> {
     // Counting from March puts the leap day at the end of the year.
     let (y, m) = if month > 2 { (year, month - 3) } else { (year.checked_sub(1)?, month + 9) };
-    let days = (y * 365 + y / 4 - y / 100 + y / 400 + (m * 153 + 2) / 5 + day).checked_sub(719_469)?;
-    Some(((days * 24 + n(8, 2)?) * 60 + n(10, 2)?) * 60 + n(12, 2)?)
+    (y * 365 + y / 4 - y / 100 + y / 400 + (m * 153 + 2) / 5 + day).checked_sub(719_469)
 }
 
 /// Splits off the first item: its kind, its content, and what follows.

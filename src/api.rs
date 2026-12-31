@@ -68,6 +68,11 @@ impl<A> App<A> {
     pub fn logs(&self) -> PathBuf {
         self.data.join("logs.db")
     }
+
+    /// Requests to web sites.
+    pub fn requests(&self) -> PathBuf {
+        self.data.join("requests.db")
+    }
 }
 
 /// A panic in one request must not lock everyone out. Both stores keep their
@@ -281,6 +286,7 @@ pub fn router<A: Apply + Send + 'static>(app: Arc<App<A>>) -> Router {
         .route("/versions/{n}", get(version::<A>))
         .route("/versions/{n}/load", post(load::<A>))
         .route("/traffic", get(traffic::<A>))
+        .route("/requests", get(requests::<A>))
         .route("/apps", get(catalog::<A>))
         .route("/policy-test", get(policy_test::<A>))
         .route("/capture", get(packet_capture::<A>))
@@ -801,6 +807,16 @@ async fn vpn<A: Apply + Send + 'static>(State(app): Ctx<A>, _: Admin) -> Reply {
 async fn traffic<A: Apply + Send + 'static>(State(app): Ctx<A>, _: Admin, filter: Result<Query<Filter>, QueryRejection>) -> Reply {
     let Query(f) = filter?;
     blocking(&app, move |app| ok(logs::search(&app.logs(), &f).map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?)).await
+}
+
+async fn requests<A: Apply + Send + 'static>(
+    State(app): Ctx<A>,
+    _: Admin,
+    filter: Result<Query<crate::requests::Filter>, QueryRejection>,
+) -> Reply {
+    let Query(f) = filter?;
+    blocking(&app, move |app| ok(crate::requests::search(&app.requests(), &f).map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?))
+        .await
 }
 
 #[derive(Deserialize)]

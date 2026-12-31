@@ -20,6 +20,7 @@
   import Password from "./pages/Password.svelte";
   import PolicyTest from "./pages/PolicyTest.svelte";
   import Releases from "./pages/Releases.svelte";
+  import Requests from "./pages/Requests.svelte";
   import Routing from "./pages/Routing.svelte";
   import Traffic from "./pages/Traffic.svelte";
   import Vpn from "./pages/Vpn.svelte";
@@ -103,6 +104,7 @@
       {#if error}<p class="error" role="alert">{error}</p>{/if}
       {#key page}
         {#if page === "traffic"}<Traffic />
+        {:else if page === "requests"}<Requests />
         {:else if page === "leases"}<Leases />
         {:else if page === "vpn"}<Vpn />
         {:else if page === "devices"}<Devices />

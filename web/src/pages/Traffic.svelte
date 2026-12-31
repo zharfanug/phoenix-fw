@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { call, errorText, when } from "../lib/api";
+  import { call, errorText, size, when } from "../lib/api";
   import { session } from "../lib/state.svelte";
 
   interface Entry {
@@ -70,11 +70,6 @@
   });
 
   const zones = $derived((session.config.zones ?? []).map((z: { name: string }) => z.name) as string[]);
-  const size = (n: number) => {
-    let i = 0;
-    for (; n >= 1024 && i < 4; i++) n /= 1024;
-    return `${i && n < 10 ? n.toFixed(1) : Math.round(n)} ${["B", "KiB", "MiB", "GiB", "TiB"][i]}`;
-  };
   const length = (e: Entry) => (e.open ? "open" : e.end === null ? "?" : `${e.end - e.start} s`);
   const appName = (id: string) => session.catalog.apps.find((a) => a.id === id)?.name ?? id;
   const nat = (ip: string | null, port: number | null) => (ip ? `→ ${ip}${port ? `:${port}` : ""}` : "");

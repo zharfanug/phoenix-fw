@@ -385,6 +385,7 @@ export const tabs = ["Monitor", "Policies", "Objects", "Network", "Sites", "Devi
 /** Pages that are not part of the candidate. */
 export const otherPages: Record<string, { tab: string; title: string; superuser?: boolean }> = {
   traffic: { tab: "Monitor", title: "Traffic" },
+  requests: { tab: "Monitor", title: "Site requests" },
   leases: { tab: "Monitor", title: "DHCP leases" },
   vpn: { tab: "Monitor", title: "VPN" },
   devices: { tab: "Monitor", title: "VPN devices" },

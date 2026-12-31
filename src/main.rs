@@ -14,7 +14,7 @@ use phoenixd::{
     model::Config,
     nft::{self, Live},
     pair::{self, Memory},
-    proxy, release,
+    proxy, release, requests,
     store::{Apply, Store, now},
     syslog::{Forwarder, Severity},
     system::{self, System},
@@ -111,17 +111,13 @@ async fn serve() -> Res {
         alerts: Alerts::default().into(),
         pair: Mutex::default(),
     });
-    let (names, mut seen) = (app.clone(), 0);
-    let new_names = move || {
-        // A commit holds the lock for a while. The next batch asks again.
-        let store = names.store.try_lock().ok()?;
-        let changes = store.changes();
-        let c = (changes != seen).then(|| store.running().ok())??;
-        seen = changes;
-        Some(Names::new(&c))
-    };
+    let mut config = new_config(&app);
+    let new_names = move || config().map(|c| Names::new(&c));
     // A damaged log must not stop the firewall.
     let log = logs::collect(&app.logs(), app.syslog.clone(), new_names).inspect_err(|e| eprintln!("the traffic log is off: {e}")).ok();
+    if let Err(e) = requests::collect(&app.requests(), app.syslog.clone(), new_config(&app)) {
+        eprintln!("the request log is off: {e}");
+    }
     let classes = lock(&app.store).system().classes();
     std::thread::spawn(move || {
         apps::run(
@@ -170,6 +166,19 @@ async fn serve() -> Res {
     }
     axum_server::from_tcp_rustls(listener, tls)?.serve(service).await?;
     Ok(())
+}
+
+/// Returns the running configuration each time it has changed.
+fn new_config(app: &Arc<App<System>>) -> impl FnMut() -> Option<Config> + Send + 'static {
+    let (app, mut seen) = (app.clone(), 0);
+    move || {
+        // A commit holds the lock for a while. The next call asks again.
+        let store = app.store.try_lock().ok()?;
+        let changes = store.changes();
+        let c = (changes != seen).then(|| store.running().ok())??;
+        seen = changes;
+        Some(c)
+    }
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {

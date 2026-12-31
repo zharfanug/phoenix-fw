@@ -156,6 +156,7 @@ in
       "d /var/lib/kea 0750 kea kea -"
       "d /run/phoenix-kea 0750 kea kea -"
       "d /var/lib/phoenix-traefik 0700 traefik traefik -"
+      "d /var/log/phoenix-traefik 0750 traefik traefik -"
       "d /var/lib/chrony 0750 chrony chrony -"
       "d /run/phoenix-unbound 0750 unbound unbound -"
       "d /var/lib/unbound 0750 unbound unbound -"
@@ -274,12 +275,14 @@ in
         bindsTo = [ "phoenix-zebra.service" ];
       };
 
-      phoenix-traefik = service {
+      phoenix-traefik = lib.recursiveUpdate (service {
         description = "Publishes web sites";
         command = "${pkgs.traefik}/bin/traefik --configFile=/run/phoenix/traefik.yaml";
         user = "traefik";
         capabilities = [ ];
-        writable = [ "/var/lib/phoenix-traefik" ];
+        writable = [ "/var/lib/phoenix-traefik" "/var/log/phoenix-traefik" ];
+      }) {
+        serviceConfig.UMask = "0027";
       };
 
       phoenix-chrony = service {

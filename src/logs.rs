@@ -308,10 +308,10 @@ fn write(db: &mut Connection, events: &[Event], apps: &mut Apps, names: &Names, 
 
 /// Deletes the oldest twentieth when the database is too large. The file keeps
 /// its size and the space is used again.
-fn prune(db: &Connection, max: u64) -> rusqlite::Result<()> {
+pub(crate) fn prune(db: &Connection, table: &str, max: u64) -> rusqlite::Result<()> {
     let used = "SELECT (page_count - freelist_count) * page_size FROM pragma_page_count, pragma_freelist_count, pragma_page_size";
     if db.query_row(used, [], |r| r.get::<_, u64>(0))? > max {
-        db.execute("DELETE FROM session WHERE id <= (SELECT min(id) + (max(id) - min(id)) / 20 FROM session)", [])?;
+        db.execute(&format!("DELETE FROM {table} WHERE id <= (SELECT min(id) + (max(id) - min(id)) / 20 FROM {table})"), [])?;
     }
     Ok(())
 }
@@ -355,7 +355,7 @@ fn write_events(mut db: Connection, from: &Receiver<Event>, syslog: &Forwarder, 
             Ok(_) => {}
             Err(e) => eprintln!("traffic log: {} events were not saved: {e}", batch.len()),
         }
-        if let Err(e) = prune(&db, MAX_BYTES) {
+        if let Err(e) = prune(&db, "session", MAX_BYTES) {
             eprintln!("traffic log: old sessions were not deleted: {e}");
         }
     }
@@ -570,10 +570,10 @@ mod tests {
         let mut db = open(&path).unwrap();
         let events: Vec<_> = (0..1000).map(|_| start("deny:default", 1, "10.0.0.1")).collect();
         write(&mut db, &events, &mut Apps::new(), &Names::default(), &HashMap::new()).unwrap();
-        prune(&db, u64::MAX).unwrap();
+        prune(&db, "session", u64::MAX).unwrap();
         let count = |db: &Connection| db.query_row("SELECT count(*), min(id) FROM session", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
         assert_eq!(count(&db), (1000, 1));
-        prune(&db, 1).unwrap();
+        prune(&db, "session", 1).unwrap();
         assert_eq!(count(&db), (950, 51));
     }
 

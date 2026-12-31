@@ -23,3 +23,10 @@ export async function call<T = unknown>(method: string, path: string, body?: unk
 
 export const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 export const when = (seconds: number) => new Date(seconds * 1000).toLocaleString();
+
+/** A number of bytes for people. */
+export const size = (n: number) => {
+  let i = 0;
+  for (; n >= 1024 && i < 4; i++) n /= 1024;
+  return `${i && n < 10 ? n.toFixed(1) : Math.round(n)} ${["B", "KiB", "MiB", "GiB", "TiB"][i]}`;
+};

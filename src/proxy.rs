@@ -4,13 +4,15 @@
 //! interface of the firewall. Rules send ports 80 and 443 there, on the chosen
 //! interfaces only.
 
-use crate::{model::*, nft::expand, tls};
+use crate::{model::*, nft::expand, requests, tls};
 use base64::{Engine, prelude::BASE64_STANDARD};
 use serde_json::{Map, Value, json};
 use std::{collections::BTreeMap, net::Ipv4Addr, path::Path};
 
 pub const HTTP: u16 = 10080;
 pub const HTTPS: u16 = 10443;
+/// Ends the name of the router that leads from http to https.
+pub const REDIRECT: &str = "-http";
 /// Certificates that Traefik got by ACME, with their keys.
 pub const ACME_STORE: &str = "/var/lib/phoenix-traefik/acme.json";
 
@@ -36,6 +38,11 @@ pub fn fixed(c: &Config, dynamic: &Path, ca: &Path) -> String {
         "entryPoints": {
             "web": {"address": format!(":{HTTP}"), "http": http},
             "websecure": {"address": format!(":{HTTPS}"), "http": http, "http3": {"advertisedPort": 443}},
+        },
+        "accessLog": {
+            "filePath": requests::FILE,
+            "format": "json",
+            "fields": {"headers": {"defaultMode": "drop", "names": {"User-Agent": "keep"}}},
         },
         "providers": {"file": {"filename": dynamic, "watch": true}},
     });
@@ -97,7 +104,7 @@ pub fn dynamic(c: &Config, keys: &BTreeMap<String, String>, attempt: u32) -> Str
         if encrypted {
             router["tls"] = if s.certificate.to_string() == ACME { json!({"certResolver": "acme"}) } else { json!({}) };
             let to_https = json!({"rule": matches, "service": id, "entryPoints": ["web"], "middlewares": ["to-https"]});
-            routers.insert(format!("{id}-http"), to_https);
+            routers.insert(format!("{id}{REDIRECT}"), to_https);
         }
         routers.insert(id.clone(), router);
 

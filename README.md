@@ -117,6 +117,7 @@ firewall.
 - The firewall itself connects to the servers, so security rules do not apply to sites.
   Servers see the firewall as client, and the real one in `X-Forwarded-For`.
 - Header names with underscores are removed when they look like another header.
+- Monitor > Site requests shows every request, without the part of the address after `?`.
 - A pair shares certificates. Open connections to sites end when the other one takes over.
 
 ## OSPF
