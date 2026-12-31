@@ -44,14 +44,21 @@ in
     };
     server = { pkgs, ... }: {
       imports = [ common.acme ];
-      virtualisation.vlans = [ 2 ];
+      virtualisation.vlans = [ 2 4 ];
       virtualisation.memorySize = 512;
       networking.interfaces = lib.mkForce {
         eth1.ipv4.addresses = [{ address = "198.51.100.2"; prefixLength = 24; }];
+        eth2.ipv4.addresses = [{ address = "10.9.0.254"; prefixLength = 24; }];
       };
       networking.firewall.enable = false;
       environment.systemPackages = [ pkgs.wireguard-tools pkgs.openssl ];
       services.caddy = { enable = true; virtualHosts."http://:8080".extraConfig = "respond hello"; virtualHosts."http://:8081".extraConfig = "respond 203.0.113.50"; };
+      # Management addresses by DHCP, as after an installation.
+      systemd.services.management = {
+        wantedBy = [ "multi-user.target" ];
+        after = [ "network.target" ];
+        serviceConfig = { Restart = "always"; ExecStart = "${pkgs.dnsmasq}/bin/dnsmasq -k -p 0 -i eth2 --bind-interfaces --dhcp-range=10.9.0.10,10.9.0.50 --dhcp-option=3 --dhcp-leasefile=/tmp/leases"; };
+      };
       services.frr.ospfd.enable = true;
       services.frr.config = ''
         interface eth1
@@ -171,7 +178,7 @@ in
             {"name": "eth1", "zone": "lan", "mode": "static", "address": "10.1.0.1/24", "allow": ["ping", "dns", "dhcp"]},
             {"name": "eth2", "zone": "wan", "mode": "static", "address": "198.51.100.1/24"},
             {"name": "eth3", "mode": "static", "address": "169.254.7.1/30", "second_address": "169.254.7.2/30"},
-            {"name": "eth4", "mode": "static", "address": "10.9.0.1/24", "second_address": "10.9.0.2/24", "allow": ["https"]},
+            {"name": "eth4", "mode": "dhcp", "allow": ["https"]},
         ]
         c["zones"].append({"id": "vpn", "name": "VPN"})
         c["tunnels"] = [{"name": "wg0", "zone": "vpn", "address": "10.8.0.1/24", "port": 51820}]
@@ -201,12 +208,13 @@ in
 
     with subtest("the second one joins"):
         def reachable(c):
-            c["interfaces"].append({"name": "eth4", "mode": "static", "address": "10.9.0.2/24"})
+            c["interfaces"].append({"name": "eth4", "mode": "dhcp", "allow": ["https"]})
 
         commit(reachable, machine=fw2)
         code = ask(fw1, "POST", "ha/code", {})["code"]
-        fw2.wait_until_succeeds("ping -c1 -W1 10.9.0.1 || curl -sk https://10.9.0.1/", timeout=20)
-        ask(fw2, "POST", "ha/join", {"address": "10.9.0.1", "code": code})
+        there = fw1.wait_until_succeeds("ip -4 -o addr show eth4 | grep -o '10.9.0.[0-9]*/24'", timeout=30).split("/")[0]
+        fw2.wait_until_succeeds(f"curl -sk https://{there}/", timeout=30)
+        ask(fw2, "POST", "ha/join", {"address": there, "code": code})
         # The accounts are those of the first one now.
         fw2.fail("curl -sSkf -b /tmp/jar https://127.0.0.1/api/v1/me")
         ask(fw2, "POST", "login", {"user": "admin", "password": password})

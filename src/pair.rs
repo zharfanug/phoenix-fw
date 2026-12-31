@@ -10,11 +10,11 @@ use crate::{
     api::App,
     guard::Block,
     ha, leases, lists,
-    model::{Config, Id},
+    model::{Config, Id, Mode},
     proxy, release,
     store::{Apply, Store, Version, now},
     syslog::Severity,
-    tls,
+    system, tls,
 };
 use rustls::{ClientConfig, ClientConnection, StreamOwned, pki_types::ServerName};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -60,6 +60,9 @@ pub struct Report {
     /// Hash of the lists from the web.
     #[serde(default)]
     pub lists: String,
+    /// Where it can be reached besides the link, when DHCP gives the address.
+    #[serde(default)]
+    pub addresses: Vec<Ipv4Addr>,
 }
 
 /// The answer has only what is newer than what the question reported.
@@ -198,7 +201,24 @@ fn report<A: Apply>(app: &App<A>, store: Option<&mut Store<A>>, config: &Config,
         acme: hex(&hash(&proxy::acme_store())),
         blocks,
         lists: lists::hash(lists::DIR.as_ref()),
+        addresses: addresses(config),
     })
+}
+
+/// Current addresses of interfaces for management that use DHCP.
+fn addresses(c: &Config) -> Vec<Ipv4Addr> {
+    let wanted = |name: &str| c.interfaces.iter().any(|i| i.zone.is_none() && i.mode == Mode::Dhcp && i.name.to_string() == name);
+    if !c.interfaces.iter().any(|i| i.zone.is_none() && i.mode == Mode::Dhcp) {
+        return vec![];
+    }
+    let all = system::adapters().unwrap_or_default().into_iter().filter(|a| wanted(&a.name)).flat_map(|a| a.addresses);
+    all.filter_map(|a| a.split('/').next()?.parse().ok()).collect()
+}
+
+/// Remembers over a restart where the other firewall was last. Without this, a
+/// restart while the link is cut would make both active.
+fn last_addresses(file: &Path) -> Vec<Ipv4Addr> {
+    std::fs::read(file).ok().and_then(|t| serde_json::from_slice(&t).ok()).unwrap_or_default()
 }
 
 /// Whether a request comes from the other firewall.
@@ -428,12 +448,18 @@ pub fn step<A: Apply>(app: &App<A>, m: &mut Memory) -> Result<(), String> {
     let local = m.config.local(mine.node);
     let link = local.ha_link().and_then(|i| i.second_address).map(|a| a.addr);
     let others = local.interfaces.iter().filter_map(|i| i.second_address).map(|a| a.addr).filter(|a| Some(*a) != link);
+    let file = app.data.join("peer-addresses");
+    let last = last_addresses(&file);
     let mut got = None;
-    for to in link.into_iter().chain(others).collect::<Vec<Ipv4Addr>>() {
+    for to in link.into_iter().chain(others).chain(last.iter().copied()).collect::<Vec<Ipv4Addr>>() {
         if let Ok((a, _)) = ask::<Answer>((to, 443).into(), &tls, "sync", &key.key, &mine, Duration::from_secs(1)) {
             got = Some((a, Some(to) == link));
             break;
         }
+    }
+    if let Some((a, _)) = got.as_ref().filter(|(a, _)| a.report.addresses != last && !a.report.addresses.is_empty()) {
+        let text = serde_json::to_string(&a.report.addresses).map_err(|e| e.to_string())?;
+        lists::write(&file, &text).map_err(|e| format!("{}: {e}", file.display()))?;
     }
     let theirs = got.as_ref().map(|(a, on_link)| Peer { report: a.report.clone(), seen: now(), on_link: *on_link });
     // Silence on the link looks like a failure to keepalived, but the other

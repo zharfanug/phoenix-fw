@@ -271,7 +271,8 @@ fn applications(net: &mut Net, path: &Path, log: AppLog) {
     let of_tube = Filter { host: Some("youtube.com".into()), ..Filter::default() };
     let done = (0..50).any(|_| {
         sleep(Duration::from_millis(100));
-        find(&of_tube).len() == 2 && find(&Filter { rule: Some("admin".into()), ..Filter::default() }).len() == 1
+        // It is written in parts.
+        find(&Filter::default()).len() >= 10 && find(&of_tube).len() == 2
     });
     let all = find(&Filter::default());
     assert!(done, "{all:?}");

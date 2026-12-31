@@ -211,7 +211,8 @@ same adapters in the same order, on different hosts, and one more network betwee
 
 1. On the first, add an interface without a zone for the link, with an address for
    each firewall, such as `169.254.7.1/30` and `169.254.7.2/30`. Give the other
-   interfaces without a zone a second address too. Interfaces in zones need fixed
+   interfaces without a zone a second address too, or use DHCP there. They are the way
+   around a broken link: without one, both firewalls become active when it breaks. Interfaces in zones need fixed
    addresses; the active firewall has them.
 2. Under Device > High availability choose the link and the second host name. Commit.
    Traffic stops for a few seconds.
