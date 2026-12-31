@@ -304,11 +304,12 @@ in
           ExecStartPre = pkgs.writeShellScript "phoenix-crowdsec-prepare" ''
             set -e
             install -m 0600 ${crowdsecRules}/data/* /var/lib/phoenix-crowdsec/
+            # phoenixd keeps the list. Old decisions would undo what happened since.
+            rm -f /var/lib/phoenix-crowdsec/crowdsec.db*
             touch /var/lib/phoenix-crowdsec/credentials.yaml
             chmod 0600 /var/lib/phoenix-crowdsec/credentials.yaml
             run() { cscli -c /run/phoenix/crowdsec/config.yaml "$@"; }
             run machines add phoenix --auto --force -f /var/lib/phoenix-crowdsec/credentials.yaml
-            run bouncers delete phoenixd || true
             run bouncers add phoenixd -k "$(cat /run/phoenix/crowdsec/key)" > /dev/null
           '';
         };

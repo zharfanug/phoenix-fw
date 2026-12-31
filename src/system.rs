@@ -56,8 +56,8 @@ pub struct System {
     repeat_at: u64,
     /// Attackers whose packets are dropped.
     blocked: BTreeSet<Range>,
-    guard_at: u64,
-    guard_failures: u32,
+    /// Everyone on the list, also those whom the configuration spares.
+    wanted: BTreeSet<Range>,
     /// How often sites asked for missing certificates, and when to ask again.
     acme_attempt: u32,
     acme_at: u64,
@@ -79,8 +79,7 @@ impl Default for System {
             names: BTreeMap::new(),
             repeat_at: 0,
             blocked: BTreeSet::new(),
-            guard_at: 0,
-            guard_failures: 0,
+            wanted: BTreeSet::new(),
             acme_attempt: 0,
             acme_at: 0,
         }
@@ -155,6 +154,21 @@ pub fn route(to: Ipv4Addr) -> Result<Hop, String> {
     })
 }
 
+/// Those who scan ports, as the ruleset noticed. It then forgets them.
+pub fn take_scanners() -> Result<Vec<Ipv4Addr>, String> {
+    let v: serde_json::Value =
+        serde_json::from_str(&run("nft", &["-j", "list", "set", "ip", "phoenix", nft::SCANNERS])?).map_err(|e| format!("nft: {e}"))?;
+    let set = v["nftables"].as_array().into_iter().flatten().find_map(|x| x.get("set"));
+    let all = set.and_then(|s| s["elem"].as_array()).into_iter().flatten();
+    // With a time limit it is {"elem": {"val": "192.0.2.1", ...}}.
+    let address = |e: &serde_json::Value| e.as_str().or_else(|| e["elem"]["val"].as_str())?.parse().ok();
+    let all: Vec<Ipv4Addr> = all.filter_map(address).collect();
+    if !all.is_empty() {
+        run("nft", &["flush", "set", "ip", "phoenix", nft::SCANNERS])?;
+    }
+    Ok(all)
+}
+
 /// What the kernel knows about the peers of all tunnels.
 pub fn vpn_peers() -> Result<HashMap<(String, String), wireguard::Seen>, String> {
     run("wg", &["show", "all", "dump"]).map(|t| wireguard::read_dump(&t))
@@ -163,7 +177,17 @@ pub fn vpn_peers() -> Result<HashMap<(String, String), wireguard::Seen>, String>
 /// What OSPF knows: neighbours and the routes learned from them.
 pub fn ospf_state() -> Result<(Vec<ospf::Neighbour>, Vec<ospf::Learned>), String> {
     let json = |t: String| if t.trim().is_empty() { Ok(Value::Null) } else { serde_json::from_str(&t).map_err(|e| format!("OSPF: {e}")) };
-    let seen = run("vtysh", &["--vty_socket", "/run/phoenix-frr", "-d", "ospfd", "-c", "show ip ospf neighbor json"])?;
+    let ask = || run("vtysh", &["--vty_socket", "/run/phoenix-frr", "-d", "ospfd", "-c", "show ip ospf neighbor json"]);
+    // New settings restart it, and then it does not answer for a moment.
+    let mut seen = ask();
+    for _ in 0..10 {
+        if seen.is_ok() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        seen = ask();
+    }
+    let seen = seen.map_err(|_| "OSPF does not answer")?;
     let routes = run("ip", &["-j", "route", "show", "proto", "ospf"])?;
     Ok((ospf::neighbours(&json(seen)?), ospf::routes(&json(routes)?)))
 }
@@ -195,8 +219,6 @@ const ZEBRA: &str = "phoenix-zebra";
 const OSPFD: &str = "phoenix-ospfd";
 const TRAEFIK: &str = "phoenix-traefik";
 const CROWDSEC: &str = "phoenix-crowdsec";
-/// Seconds between two questions to CrowdSec.
-const GUARD_INTERVAL: u64 = 5;
 
 /// Which services run besides ours, and whether this configuration needs them.
 fn services(c: &Config, active: bool) -> [(&'static str, bool); 9] {
@@ -342,35 +364,28 @@ impl System {
         run("systemctl", &["--no-block", verb, CROWDSEC]).map(drop)
     }
 
-    /// Drops who is an attacker now, and nobody else.
-    fn follow_guard(&mut self, now: u64) -> Result<(), String> {
-        let Some(c) = self.current.as_ref().filter(|c| self.active && guard::is_on(c)) else { return Ok(()) };
-        if now < self.guard_at {
+    /// Drops who is on the list now, and nobody else.
+    fn follow_blocked(&mut self) -> Result<(), String> {
+        let Some(c) = &self.current else { return Ok(()) };
+        let new = guard::dropped(c, &self.wanted);
+        if new == self.blocked || !nft::has_zones(c) {
             return Ok(());
         }
-        self.guard_at = now + GUARD_INTERVAL;
-        let new = match guard::decisions(c, &guard::key(&self.run)) {
-            Ok(all) => guard::blocked(&all),
-            Err(e) => {
-                self.guard_failures += 1;
-                // It may just be starting.
-                return if self.guard_failures < 12 { Ok(()) } else { Err(e) };
-            }
-        };
-        self.guard_failures = 0;
-        if new != self.blocked {
-            let mut cmd = String::from("flush set ip phoenix blocked\n");
-            if !new.is_empty() {
-                cmd += &format!("add element ip phoenix blocked {{ {} }}\n", nft::join(merge_ranges(new.iter().copied())));
-            }
-            run("nft", &[&cmd])?;
-            for r in new.difference(&self.blocked).filter(|r| r.first == r.last) {
-                // Sessions on the fast path do not meet the rule. This fails
-                // when there are none.
-                let _ = run("conntrack", &["-D", "-s", &r.first.to_string()]);
-            }
-            self.blocked = new;
+        let mut text = String::from("flush set ip phoenix blocked\n");
+        if !new.is_empty() {
+            text += &format!("add element ip phoenix blocked {{ {} }}\n", nft::join(merge_ranges(new.iter().copied())));
         }
+        // It can be too long for an argument.
+        let file = self.run.join("blocked.nft");
+        put(&file, &text).map_err(|e| format!("write blocked addresses: {e}"))?;
+        run("nft", &["-f", &file.to_string_lossy()])?;
+        for r in new.difference(&self.blocked) {
+            // Sessions on the fast path do not meet the rule. This fails when
+            // there are none.
+            let size = u64::from(r.last.to_bits()) - u64::from(r.first.to_bits()) + 1;
+            let _ = run("conntrack", &["-D", "-s", &format!("{}/{}", r.first, 32 - size.ilog2())]);
+        }
+        self.blocked = new;
         Ok(())
     }
 
@@ -571,12 +586,7 @@ impl Apply for System {
         let c = &c.local(self.node);
         let io = |e: io::Error| format!("write service files: {e}");
         let leases = leases::read(&self.leases, now()).unwrap_or_default();
-        if !guard::is_on(c) {
-            self.blocked.clear();
-        } else if let Ok(all) = guard::decisions(c, &guard::key(&self.run)) {
-            // After a restart of phoenixd nobody may slip in.
-            self.blocked = guard::blocked(&all);
-        }
+        self.blocked = guard::dropped(c, &self.wanted);
         let live = Live {
             missing: Self::missing(c)?,
             blocked: self.blocked.clone(),
@@ -673,8 +683,8 @@ impl Apply for System {
                 self.set_sites(c, true)?;
             }
         }
-        let guard = self.follow_guard(now);
-        self.follow_leases(now).and(guard)
+        let blocked = self.follow_blocked();
+        self.follow_leases(now).and(blocked)
     }
 
     fn active(&self) -> bool {
@@ -683,6 +693,10 @@ impl Apply for System {
 
     fn set_node(&mut self, node: u8) -> u8 {
         std::mem::replace(&mut self.node, node)
+    }
+
+    fn set_blocked(&mut self, all: BTreeSet<Range>) {
+        self.wanted = all;
     }
 
     fn set_secrets(&mut self, s: Secrets) {

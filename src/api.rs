@@ -515,7 +515,9 @@ async fn login<A: Apply + Send + 'static>(
     let source = from.ip().to_string();
     let user = check_login(&app, &l, &source).await;
     blocking(&app, move |app| {
-        let config = lock(&app.store).running()?;
+        let mut store = lock(&app.store);
+        let (config, active) = (store.running()?, store.system().active());
+        drop(store);
         let mut a = lock(&app.accounts);
         let name: String = l.user.chars().take(64).collect();
         let mut finish = |u: User| {
@@ -543,6 +545,12 @@ async fn login<A: Apply + Send + 'static>(
                 if e.1["code_needed"].is_null() {
                     let why = if reason.is_empty() { e.1["error"].as_str().unwrap_or_default() } else { &reason };
                     a.audit(&name, &source, "login failed", why)?;
+                    let wrong = [StatusCode::UNAUTHORIZED, StatusCode::TOO_MANY_REQUESTS].contains(&e.0);
+                    if config.protection.block_logins && active && wrong && a.is_guessing(&source, now()) {
+                        let until = now() + u64::from(config.protection.block_hours) * 3600;
+                        let reason = "failed logins to the firewall".into();
+                        a.block(&guard::Block { address: source.clone(), reason, source: guard::Source::Login, until }, now())?;
+                    }
                 }
                 Err(e)
             }
@@ -683,13 +691,13 @@ struct Key {
 
 async fn blocked<A: Apply + Send + 'static>(State(app): Ctx<A>, _: Admin) -> Reply {
     blocking(&app, |app| {
-        let c = lock(&app.store).running()?;
-        if !guard::is_on(&c) || !lock(&app.store).system().active() {
-            return ok(json!({"on": false, "list": []}));
-        }
-        let run = guard::RUN.as_ref();
-        let list = guard::decisions(&c, &guard::key(run)).map_err(|e| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, e))?;
-        ok(json!({"on": true, "list": list}))
+        let spared = guard::spared(&lock(&app.store).running()?);
+        let all = lock(&app.accounts).blocks(now())?;
+        let list = all.iter().map(|b| {
+            let dropped = guard::range(&b.address).is_some_and(|r| !guard::is_spared(&spared, r));
+            json!({"address": b.address, "reason": b.reason, "source": b.source, "until": b.until, "blocked": dropped})
+        });
+        ok(list.collect::<Vec<_>>())
     })
     .await
 }
@@ -708,6 +716,11 @@ fn any_network(text: &str) -> Result<Cidr, ApiError> {
     text.parse().map_err(|e: String| ApiError::new(StatusCode::BAD_REQUEST, e))
 }
 
+/// As the list has it.
+fn listed(c: Cidr) -> String {
+    if c.len == 32 { c.addr.to_string() } else { c.network().to_string() }
+}
+
 async fn block<A: Apply + Send + 'static>(State(app): Ctx<A>, admin: Admin, body: Body<Block>) -> Reply {
     admin.policy()?;
     let Json(b) = body?;
@@ -722,23 +735,24 @@ async fn block<A: Apply + Send + 'static>(State(app): Ctx<A>, admin: Admin, body
     if b.reason.trim().is_empty() || b.reason.len() > 200 || b.reason.contains(char::is_control) {
         return bad("a short reason is needed");
     }
+    let address = listed(address);
     blocking(&app, move |app| {
-        if !guard::is_on(&lock(&app.store).running()?) {
-            return Err(ApiError::new(StatusCode::CONFLICT, "blocking is off, see Policies > Protection"));
-        }
         admin.audit(app, "block address", &format!("{address} for {} h: {}", b.hours, b.reason))?;
-        ok(guard::block(guard::RUN.as_ref(), address, b.hours, &b.reason)
-            .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?)
+        let until = now() + u64::from(b.hours) * 3600;
+        let block = guard::Block { address, reason: b.reason, source: guard::Source::Administrator, until };
+        ok(lock(&app.accounts).block(&block, now())?)
     })
     .await
 }
 
 async fn unblock<A: Apply + Send + 'static>(State(app): Ctx<A>, admin: Admin, Path(address): Path<String>) -> Reply {
     admin.policy()?;
-    let address = any_network(&address)?;
+    let address = listed(any_network(&address)?);
     blocking(&app, move |app| {
-        admin.audit(app, "unblock address", &address.to_string())?;
-        ok(guard::unblock(guard::RUN.as_ref(), address).map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?)
+        admin.audit(app, "unblock address", &address)?;
+        let c = lock(&app.store).running()?;
+        let there = guard::unblock(&c, &app.accounts, &address).map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        if there { ok(json!({})) } else { Err(ApiError::new(StatusCode::NOT_FOUND, "this address is not on the list")) }
     })
     .await
 }

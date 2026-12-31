@@ -91,6 +91,16 @@ delete table ip phoenix
 table ip phoenix {
 "#;
 
+/// Set of those who scan ports.
+pub const SCANNERS: &str = "scanners";
+/// So many closed ports in a minute are a scan.
+const SCAN: u32 = 20;
+
+/// Whether the ruleset can block anyone.
+pub fn has_zones(c: &Config) -> bool {
+    c.ports().any(|i| i.zone.is_some())
+}
+
 struct Renderer<'a> {
     c: &'a Config,
     /// Only if a rule asks for applications.
@@ -99,24 +109,39 @@ struct Renderer<'a> {
 
 impl Renderer<'_> {
     /// Drops attackers before anything else looks at their packets, and those
-    /// who start too much.
+    /// who start too much. Notices port scans.
     fn guard(&self, o: &mut String, blocked: &BTreeSet<Range>) {
         let zoned = self.zones("iifname", &Match::Only(self.c.zones.iter().map(|z| z.id.clone()).collect()));
         let Some(zoned) = zoned else { return };
-        if guard::is_on(self.c) {
-            let now = elements(blocked);
-            line(o, format_args!("set blocked {{ type ipv4_addr; flags interval;{now} }}"));
-            line(o, format_args!("chain attackers {{\n\t\ttype filter hook prerouting priority raw;"));
-            rule(o, &format!("{zoned}ip saddr @blocked counter name blocked drop"));
+        line(o, format_args!("set blocked {{ type ipv4_addr; flags interval;{} }}", elements(blocked)));
+        line(o, format_args!("chain attackers {{\n\t\ttype filter hook prerouting priority raw;"));
+        rule(o, &format!("{zoned}ip saddr @blocked counter name blocked drop"));
+        line(o, format_args!("}}"));
+        let x = &self.c.protection;
+        let from = self.zones("iifname", &x.limited).map(|z| if z.is_empty() { zoned } else { z });
+        let limits = x.new_sessions_per_second.is_some() || x.open_sessions.is_some();
+        if limits || x.block_scans {
+            let spared = elements(&guard::spared(self.c).into_iter().collect());
+            line(o, format_args!("set spared {{ type ipv4_addr; flags interval;{spared} }}"));
+        }
+        if x.block_scans {
+            // Many different ports that are closed. Each counts once a minute.
+            line(o, format_args!("set tried {{ type ipv4_addr . inet_service; size 65535; flags dynamic, timeout; timeout 1m; }}"));
+            line(o, format_args!("set tries {{ type ipv4_addr; size 65535; flags dynamic, timeout; timeout 5m; }}"));
+            line(o, format_args!("set {SCANNERS} {{ type ipv4_addr; size 65535; flags dynamic, timeout; timeout 1h; }}"));
+            line(o, format_args!("chain refused {{"));
+            if let Some(from) = &from {
+                rule(
+                    o,
+                    &format!(
+                        "{from}ip saddr != @spared ip saddr . tcp dport != @tried add @tried {{ ip saddr . tcp dport }} \
+                         add @tries {{ ip saddr limit rate over {SCAN}/minute burst {SCAN} packets }} add @{SCANNERS} {{ ip saddr }}"
+                    ),
+                );
+            }
             line(o, format_args!("}}"));
         }
-        let x = &self.c.protection;
-        let Some(from) = self.zones("iifname", &x.limited).map(|z| if z.is_empty() { zoned } else { z }) else { return };
-        if x.new_sessions_per_second.is_none() && x.open_sessions.is_none() {
-            return;
-        }
-        let spared = elements(&guard::spared(self.c).into_iter().collect());
-        line(o, format_args!("set spared {{ type ipv4_addr; flags interval;{spared} }}"));
+        let Some(from) = from.filter(|_| limits) else { return };
         line(o, format_args!("set starts {{ type ipv4_addr; size 65535; flags dynamic, timeout; timeout 10s; }}"));
         line(o, format_args!("set open {{ type ipv4_addr; size 65535; flags dynamic; }}"));
         line(o, format_args!("chain limit_source {{"));
@@ -178,6 +203,7 @@ impl Renderer<'_> {
                 rule(o, &format!("iifname \"{}\" {m} accept", i.name));
             }
         }
+        self.notice(o, "");
         line(o, format_args!("}}"));
     }
 
@@ -259,6 +285,9 @@ impl Renderer<'_> {
                 if x.action == Action::Reject && looks {
                     rule(o, &format!("{m}{class}meta mark != 0 counter name rule_{} {log}goto refuse", x.id));
                 }
+                if x.action != Action::Allow {
+                    self.notice(o, &format!("{m}{class}"));
+                }
                 rule(o, &format!("{m}{class}counter name rule_{} {log}{verdict}", x.id));
             }
         }
@@ -268,8 +297,16 @@ impl Renderer<'_> {
                 rule(o, &format!("iifname {0} oifname {0} {accept}", nics(&own)));
             }
         }
+        self.notice(o, "");
         rule(o, &deny);
         line(o, format_args!("}}"));
+    }
+
+    /// Looks for port scans in what is about to be refused.
+    fn notice(&self, o: &mut String, m: &str) {
+        if self.c.protection.block_scans && has_zones(self.c) {
+            rule(o, &format!("{m}tcp flags & (syn | ack) == syn jump refused"));
+        }
     }
 
     fn nat(&self, o: &mut String) {

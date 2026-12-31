@@ -81,6 +81,7 @@ async fn serve() -> Res {
     let mut store = Store::open(data, System::default(), Config::empty("phoenix".parse()?))?;
     store.system().set_node(accounts.node()?);
     store.system().set_secrets(accounts.secrets()?);
+    set_blocked(&mut store, &accounts);
     let before = store.state().running;
     let mut works = true;
     if before == 0 {
@@ -137,6 +138,8 @@ async fn serve() -> Res {
     std::thread::spawn(move || follow_pair(&timer));
     let timer = app.clone();
     std::thread::spawn(move || follow_vpn(&timer));
+    let timer = app.clone();
+    std::thread::spawn(move || follow_attackers(&timer));
 
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let tls = tls(&data.join("tls-cert.pem"), &data.join("tls-key.pem")).await?;
@@ -207,6 +210,7 @@ fn watch(app: &App<System>) {
             Ok(s) => store.system().set_secrets(s),
             Err(e) => eprintln!("the secrets of services cannot be read: {e}"),
         }
+        set_blocked(&mut store, &lock(&app.accounts));
         let before = store.state().running;
         let undo = store.tick(now()).err().map(|e| format!("undoing the unconfirmed commit failed: {e}"));
         let follow = store.refresh(now()).err().map(|e| format!("following changes failed: {e}"));
@@ -286,6 +290,39 @@ async fn check_owners(app: Arc<App<System>>) {
                 a.block_devices(&owner, !allowed).and_then(|new| if new { a.event(Severity::Notice, what, &owner) } else { Ok(()) });
             if let Err(e) = result {
                 eprintln!("{what}: {owner}: {e}");
+            }
+        }
+    }
+}
+
+fn set_blocked(store: &mut Store<System>, accounts: &Accounts) {
+    match accounts.blocks(now()) {
+        Ok(all) => store.system().set_blocked(all.iter().filter_map(|b| guard::range(&b.address)).collect()),
+        Err(e) => eprintln!("the blocked addresses cannot be read: {e}"),
+    }
+}
+
+/// Finds new attackers.
+fn follow_attackers(app: &App<System>) {
+    let mut failures = 0;
+    loop {
+        std::thread::sleep(Duration::from_secs(5));
+        let c = {
+            let mut store = lock(&app.store);
+            let Ok(c) = store.running() else { continue };
+            if !store.system().active() {
+                continue;
+            }
+            c
+        };
+        match guard::follow(&c, &app.accounts) {
+            Ok(()) => failures = 0,
+            Err(e) => {
+                failures += 1;
+                // CrowdSec needs some seconds to start.
+                if failures == 12 {
+                    eprintln!("looking for attackers failed: {e}, trying again");
+                }
             }
         }
     }

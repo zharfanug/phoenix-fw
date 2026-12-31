@@ -145,9 +145,11 @@ export const sections: Record<string, Section> = {
     area: "policy",
     fields: [
       { key: "block_attackers", label: "Block attackers of sites", type: "flag", hint: "Looks for scans, guessed passwords and known attacks in the requests to your web sites, and then drops everything from that address in all zones. Monitor > Blocked shows who." },
+      { key: "block_scans", label: "Block port scans", type: "flag", hint: "Who tries 20 closed ports within a minute, in the zones chosen below. Senders can be forged, so list addresses that must always work under Never block." },
+      { key: "block_logins", label: "Block failed logins", type: "flag", hint: "After 20 wrong logins to this firewall or the VPN portal within an hour. Networks of interfaces without a zone are never blocked." },
       { key: "block_hours", label: "Hours to block", type: "number", required: true },
       { key: "never_block", label: "Never block", type: "many", options: addresses, hint: "These are not limited either. Include offices and monitoring that use your sites a lot." },
-      { key: "limited", label: "Limit clients in", type: "many", options: zones, any: true, hint: "The zones where the limits below count, for each source address." },
+      { key: "limited", label: "Zones", type: "many", options: zones, any: true, hint: "Where port scans and the limits below count, for each source address. Programs in inside zones can look like a scan, so the outside is often enough." },
       { key: "new_sessions_per_second", label: "New sessions per second", type: "number", hint: "Twice as many for a moment. Empty: no limit. Many people can share one address." },
       { key: "open_sessions", label: "Open sessions", type: "number", hint: "At the same time. Empty: no limit." },
     ],

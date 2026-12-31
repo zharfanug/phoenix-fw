@@ -357,10 +357,14 @@ pub struct Route {
 pub struct Protection {
     /// Drop everything from those who attack web sites.
     pub block_attackers: bool,
+    /// The same for those who try many closed ports.
+    pub block_scans: bool,
+    /// The same for those who guess passwords of the firewall itself.
+    pub block_logins: bool,
     pub block_hours: u16,
     /// Addresses and groups that are never blocked or limited.
     pub never_block: Vec<Id>,
-    /// Zones whose clients the limits are for.
+    /// Zones where scans and the limits count.
     pub limited: Match,
     /// For each source address.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -373,6 +377,8 @@ impl Default for Protection {
     fn default() -> Self {
         Protection {
             block_attackers: false,
+            block_scans: false,
+            block_logins: false,
             block_hours: 4,
             never_block: vec![],
             limited: Match::Any,

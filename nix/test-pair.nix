@@ -233,6 +233,10 @@ in
         assert ask(fw1, "GET", "leases") == ask(fw2, "GET", "leases")
         assert ask(fw2, "GET", "vpn")["public_key"] == key
         certificate = shown()
+        ask(fw1, "POST", "blocked", {"address": "203.0.113.9", "hours": 1, "reason": "test"})
+        fw2.wait_until_succeeds("nft list set ip phoenix blocked | grep 203.0.113.9", timeout=5)
+        assert ask(fw1, "GET", "blocked") == ask(fw2, "GET", "blocked") != []
+        refused(fw2, "DELETE", "blocked/203.0.113.9", None, "standby")
         fw2.fail("systemctl is-active phoenix-traefik")
         serial = "sha256sum < /var/lib/phoenix-traefik/acme.json"
         fw2.wait_until_succeeds(f"test \"$({serial})\" = '{fw1.succeed(serial).strip()}'", timeout=10)
@@ -261,6 +265,9 @@ in
         wait_active(fw2, timeout=1)
         wait_seen(fw2, lambda s: s["report"]["active"] and not s["peer"]["active"])
         # Changes work here now, and arrive there.
+        ask(fw2, "DELETE", "blocked/203.0.113.9")
+        fw1.wait_until_fails("nft list set ip phoenix blocked | grep 203.0.113.9", timeout=5)
+        assert ask(fw1, "GET", "blocked") == []
         def back(c):
             c["policy"][0]["name"] = "Changed on the second"
 

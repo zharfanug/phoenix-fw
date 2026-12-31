@@ -22,8 +22,13 @@ in
       imports = [ (common.firewall [ 1 2 ]) ];
       virtualisation.memorySize = 2048;
     };
-    server = {
-      imports = [ (host 1 [ "10.1.0.2" ]) ];
+    server = { pkgs, ... }: {
+      imports = [ (host 1 [ "10.1.0.2" "10.1.0.3" ]) ];
+      networking.defaultGateway = "10.1.0.1";
+      systemd.services.big = {
+        wantedBy = [ "multi-user.target" ];
+        script = "mkdir -p /srv; head -c 200000000 /dev/zero > /srv/big; exec ${pkgs.python3}/bin/python3 -m http.server 9000 -d /srv";
+      };
       services.caddy = {
         enable = true;
         virtualHosts."http://:8080".extraConfig = ''
@@ -71,7 +76,11 @@ in
 
 
     def blocked():
-        return {d["address"]: d for d in api("GET", "blocked")[0]["list"]}
+        return {d["address"]: d for d in api("GET", "blocked")[0]}
+
+
+    def dropped():
+        return [a for a, d in blocked().items() if d["blocked"]]
 
 
     start_all()
@@ -82,7 +91,7 @@ in
     def network(c):
         c["zones"] = [{"id": z, "name": z.upper()} for z in ["lan", "wan"]]
         c["interfaces"] += [
-            {"name": "eth1", "zone": "lan", "mode": "static", "address": "10.1.0.1/24"},
+            {"name": "eth1", "zone": "lan", "mode": "static", "address": "10.1.0.1/24", "allow": ["https", "ping"]},
             {"name": "eth2", "zone": "wan", "mode": "static", "address": "198.51.100.1/24", "allow": ["ping"]},
         ]
         c["addresses"] = [{"id": "office", "name": "Office", "type": "network", "value": "198.51.100.4"}]
@@ -93,19 +102,20 @@ in
 
     with subtest("off, nobody is blocked"):
         firewall.fail("systemctl is-active phoenix-crowdsec")
-        assert api("GET", "blocked")[0] == {"on": False, "list": []}
+        assert api("GET", "blocked")[0] == []
 
     with subtest("a scanner is blocked everywhere"):
         def on(c):
             c["protection"] = {"block_attackers": True, "block_hours": 2, "never_block": ["office"]}
         commit(on)
-        wait(lambda: firewall.execute("curl -skf -b /tmp/jar https://127.0.0.1/api/v1/blocked")[0] == 0, "CrowdSec runs")
-        time.sleep(5)
+        firewall.wait_for_open_port(8095, addr="127.0.0.1")
+        time.sleep(8)
         scan(3)
         wait(lambda: not reaches(3), "the scanner is out")
         assert reaches(2) and get("http://www.example.com/") == 200, "others are not"
         d = blocked()["198.51.100.3"]
-        assert d["blocked"] and not d["manual"] and "http-" in d["reason"] and d["remaining"].startswith("1h5"), d
+        now = int(firewall.succeed("date +%s"))
+        assert d["blocked"] and d["source"] == "sites" and "http-" in d["reason"] and 7000 < d["until"] - now <= 7200, d
 
     with subtest("spared addresses are not dropped"):
         scan(4)
@@ -126,9 +136,12 @@ in
         wait(lambda: reaches(3), "it is let in again", 10)
         api("POST", "blocked", {"address": "198.51.100.3/32", "hours": 1, "reason": "I know why"})
         wait(lambda: not reaches(3), "blocked by hand", 10)
-        assert blocked()["198.51.100.3"]["manual"] and blocked()["198.51.100.3"]["reason"] == "I know why"
+        assert blocked()["198.51.100.3"]["source"] == "administrator" and blocked()["198.51.100.3"]["reason"] == "I know why"
         api("DELETE", "blocked/198.51.100.3")
         wait(lambda: reaches(3), "let in again", 10)
+        # CrowdSec forgot it too.
+        time.sleep(7)
+        assert reaches(3) and "198.51.100.3" not in blocked()
         firewall.succeed("nft list counter ip phoenix blocked | grep -E 'packets [1-9]'")
 
     with subtest("the web application firewall"):
@@ -137,11 +150,16 @@ in
             c["protection"]["block_attackers"] = False
             c["sites"][0]["waf"] = True
         commit(waf)
+        wait(lambda: get("http://www.example.com/.env", 4) == 403, "it refuses")
         wait(lambda: get("http://www.example.com/") == 200, "it answers")
-        assert get("http://www.example.com/.env", 4) == 403
         assert get("http://www.example.com/.git/config", 4) == 403
         assert get("http://safe.example.com/.env", 4) == 404, "only where it is on"
         assert get("http://www.example.com/upload", 4, "-d 'a=1&b=hello'") == 200
+        # Refusing requests does not block who sent them.
+        for path in [".env", ".git/config", ".env", ".env"]:
+            get(f"http://www.example.com/{path}", 2)
+        time.sleep(7)
+        assert reaches(2) and "198.51.100.2" not in blocked(), blocked()
         client.succeed("head -c 5000000 /dev/zero > /tmp/some; head -c 12000000 /dev/zero > /tmp/much")
         assert get("http://www.example.com/upload", 4, "--data-binary @/tmp/some") == 200
         assert get("http://www.example.com/upload", 4, "--data-binary @/tmp/much") >= 400
@@ -154,6 +172,84 @@ in
         firewall.succeed("systemctl stop phoenix-crowdsec")
         assert get("http://www.example.com/", 4) == 503, "nobody looked, so it is refused"
         assert get("http://safe.example.com/", 4) == 200
+
+    with subtest("a block ends a running session"):
+        def allow(c):
+            c["services"] = [{"id": "big", "name": "Big", "protocol": "tcp", "ports": "9000"}]
+            c["policy"] = [
+                {"id": "big", "name": "Big", "from": ["wan"], "to": ["lan"], "source": ANY, "destination": ANY, "services": ["big"], "action": "allow", "log": True},
+                {"id": "no", "name": "No", "from": ["wan"], "to": ["lan"], "source": ANY, "destination": ANY, "services": ANY, "action": "deny"},
+            ]
+        commit(allow)
+        client.succeed("ip route add 10.1.0.0/24 via 198.51.100.1")
+        client.execute("curl -s --limit-rate 200k --interface 198.51.100.3 -o /tmp/big http://10.1.0.2:9000/big >&2 &")
+        size = lambda: int(client.succeed("stat -c %s /tmp/big 2>/dev/null || echo 0"))
+        wait(lambda: size() > 500000, "it is downloading")
+        api("POST", "blocked", {"address": "198.51.100.2/31", "hours": 1, "reason": "both"})
+        time.sleep(4)
+        before = size()
+        time.sleep(5)
+        assert size() - before < 300000, (before, size())
+        assert not reaches(3) and not reaches(2)
+        api("DELETE", "blocked/198.51.100.2%2F31")
+        wait(lambda: reaches(3), "let in again", 10)
+        client.succeed("pkill curl")
+
+    with subtest("port scans"):
+        client.succeed("""cat > /tmp/ports.py <<'EOF'
+    import socket, sys
+    for port in range(100, 100 + int(sys.argv[3])):
+        s = socket.socket()
+        s.settimeout(0.05)
+        s.bind((sys.argv[1], 0))
+        s.connect_ex((sys.argv[2], port))
+        s.close()
+    EOF""")
+        ports = lambda source, to, count: client.succeed(f"python3 /tmp/ports.py 198.51.100.{source} {to} {count}")
+        ports(3, "198.51.100.1", 60)
+        time.sleep(7)
+        assert reaches(3) and dropped() == [], "off"
+        def scans(c):
+            c["protection"]["block_scans"] = True
+        commit(scans)
+        ports(3, "198.51.100.1", 15)
+        for _ in range(60):
+            get("http://10.1.0.2:81/", 3, "--max-time 0.05")
+        time.sleep(7)
+        assert reaches(3), "a few ports are no scan, however often"
+        ports(3, "198.51.100.1", 60)
+        wait(lambda: not reaches(3), "found at the firewall itself", 10)
+        assert blocked()["198.51.100.3"]["source"] == "scan"
+        ports(2, "10.1.0.2", 60)
+        wait(lambda: not reaches(2), "found behind it", 10)
+        ports(4, "198.51.100.1", 60)
+        time.sleep(7)
+        assert reaches(4), "spared"
+        for n in [2, 3]:
+            api("DELETE", f"blocked/198.51.100.{n}")
+            wait(lambda: reaches(n), "let in again", 10)
+        time.sleep(7)
+        assert dropped() == []
+        assert any(e["action"] == "address blocked" for e in api("GET", "audit")[0])
+
+    with subtest("failed logins"):
+        def logins(c):
+            c["protection"]["block_scans"] = False
+            c["protection"]["block_logins"] = True
+        commit(logins)
+        def guess(count):
+            server.succeed(f"for i in $(seq {count}); do curl -sk -o /dev/null --max-time 5 --interface 10.1.0.3 -H 'Content-Type: application/json' -d '{{\"user\": \"admin\", \"password\": \"wrong\"}}' https://10.1.0.1/api/v1/login || true; done")
+        guess(15)
+        time.sleep(3)
+        assert dropped() == []
+        guess(5)
+        assert blocked()["10.1.0.3"]["source"] == "login"
+        wait(lambda: server.execute("ping -c1 -W1 -I 10.1.0.3 10.1.0.1")[0] != 0, "it is out", 10)
+        server.succeed("ping -c1 -W1 -I 10.1.0.2 10.1.0.1")
+        for _ in range(25):
+            firewall.execute("curl -sk -H 'Content-Type: application/json' -d '{\"user\": \"nobody\", \"password\": \"wrong\"}' https://127.0.0.1/api/v1/login")
+        assert not blocked()["127.0.0.1"]["blocked"]
+        api("DELETE", "blocked/10.1.0.3")
 
     with subtest("limits for each source"):
         def limits(c):

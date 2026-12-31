@@ -1,15 +1,19 @@
 <script lang="ts">
-  import { call, errorText } from "../lib/api";
+  import { call, errorText, when } from "../lib/api";
   import Dialog from "../lib/Dialog.svelte";
   import Fields from "../lib/Fields.svelte";
   import { sections, type Field } from "../lib/sections";
   import { session, type Item } from "../lib/state.svelte";
 
   interface Blocked {
-    on: boolean;
-    list: { address: string; reason: string; manual: boolean; remaining: string; blocked: boolean }[];
+    address: string;
+    reason: string;
+    source: "administrator" | "sites" | "scan" | "login";
+    until: number;
+    blocked: boolean;
   }
-  const get = () => call<Blocked>("GET", "blocked").then((r) => r.data);
+  const sources = { administrator: "administrator", sites: "web sites", scan: "port scan", login: "failed logins" };
+  const get = () => call<Blocked[]>("GET", "blocked").then((r) => r.data);
   let found = $state.raw(get());
   let adding = $state(false);
   let error = $state("");
@@ -34,13 +38,11 @@
     }
     found = get();
   }
-  /** `3h59m53s` without the seconds. */
-  const left = (s: string) => s.replace(/(m)[\d.]+s$/, "$1");
 </script>
 
 <div class="bar">
   <h1>Blocked</h1>
-  <span class="dim">Addresses whose packets are dropped. Changes take up to 5 seconds.</span>
+  <span class="dim">Addresses whose packets are dropped. Changes take a second.</span>
   <span class="space"></span>
   <button onclick={() => (found = get())}>Refresh</button>
   {#if mayEdit}<button class="primary" onclick={() => ((form = { address: "", hours: 4, reason: "" }), (adding = true))}>Block</button>{/if}
@@ -48,16 +50,16 @@
 {#if error}<p class="error" role="alert">{error}</p>{/if}
 {#await found then b}
   <div class="scroll">
-    {#if b.list.length}
+    {#if b.length}
       <table>
-        <thead><tr><th>Address</th><th>Reason</th><th>By</th><th>Time left</th><th>State</th><th><span class="hidden">Actions</span></th></tr></thead>
+        <thead><tr><th>Address</th><th>Reason</th><th>By</th><th>Until</th><th>State</th><th><span class="hidden">Actions</span></th></tr></thead>
         <tbody>
-          {#each b.list as d (d.address)}
+          {#each b as d (d.address)}
             <tr>
               <td>{d.address}</td>
               <td>{d.reason}</td>
-              <td>{d.manual ? "administrator" : "detection"}</td>
-              <td>{left(d.remaining)}</td>
+              <td>{sources[d.source]}</td>
+              <td>{when(d.until)}</td>
               <td>{d.blocked ? "blocked" : "never blocked"}</td>
               <td>{#if mayEdit}<button class="link" onclick={() => remove(d.address)}>Unblock</button>{/if}</td>
             </tr>
@@ -65,7 +67,7 @@
         </tbody>
       </table>
     {:else}
-      <p class="empty">{b.on ? "Nobody is blocked." : "Off. Turn it on under Policies > Protection."}</p>
+      <p class="empty">Nobody is blocked. Policies > Protection tells whom to block.</p>
     {/if}
   </div>
 {:catch e}<p class="error">{errorText(e)}</p>{/await}

@@ -3,6 +3,7 @@
 use crate::{
     devices::Device,
     directory,
+    guard::{Block, Source},
     model::Config,
     store::{Secrets, now},
     syslog::{Forwarder, Severity},
@@ -28,6 +29,12 @@ const IDLE_SECONDS: u64 = 30 * 60;
 const DIRECTORY_SECONDS: u64 = 8 * 3600;
 const MAX_FAILS: u32 = 5;
 const LOCK_SECONDS: u64 = 60;
+/// So many wrong logins from one address within the time are an attack.
+const WRONG_LOGINS: u32 = 20;
+const WRONG_SECONDS: u64 = 3600;
+/// Blocks that were not made by an administrator. Senders can be forged, so
+/// there must be an end.
+const MAX_BLOCKS: u32 = 10_000;
 pub const MIN_PASSWORD: usize = 12;
 
 #[derive(Debug, PartialEq)]
@@ -156,6 +163,8 @@ pub struct Accounts {
     sessions: HashMap<[u8; 32], Session>,
     /// Failed logins by client address, and failed codes by account, with the time they are forgotten.
     fails: HashMap<String, (u32, u64)>,
+    /// Wrong logins by address, and when to forget them.
+    wrong: HashMap<String, (u32, u64)>,
     /// Gets a copy of the audit log.
     syslog: Arc<Forwarder>,
 }
@@ -198,6 +207,12 @@ fn not_a_session() -> Error {
     Error::Refused("only people have codes, tokens do not".into())
 }
 
+fn put_block(db: &Connection, b: &Block) -> rusqlite::Result<()> {
+    let source = serde_json::to_value(b.source).ok().and_then(|v| v.as_str().map(String::from));
+    let sql = "INSERT OR REPLACE INTO block VALUES (?1, ?2, ?3, ?4)";
+    db.execute(sql, params![b.address, b.reason, source, b.until]).map(drop)
+}
+
 pub fn check_name(name: &str) -> Result<()> {
     let good = (1..=32).contains(&name.len())
         && name.starts_with(|c: char| c.is_ascii_lowercase())
@@ -218,12 +233,14 @@ impl Accounts {
              CREATE TABLE IF NOT EXISTS device (
                  id TEXT PRIMARY KEY, owner TEXT NOT NULL, name TEXT NOT NULL, public_key TEXT NOT NULL UNIQUE,
                  address TEXT NOT NULL UNIQUE, created INTEGER NOT NULL, blocked INTEGER NOT NULL) STRICT;
+             CREATE TABLE IF NOT EXISTS block (
+                 address TEXT PRIMARY KEY, reason TEXT NOT NULL, source TEXT NOT NULL, until INTEGER NOT NULL) STRICT;
              CREATE TABLE IF NOT EXISTS own (name TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
              CREATE TABLE IF NOT EXISTS audit (
                  id INTEGER PRIMARY KEY, time INTEGER NOT NULL, user TEXT NOT NULL,
                  source TEXT NOT NULL, action TEXT NOT NULL, detail TEXT NOT NULL) STRICT;",
         )?;
-        Ok(Accounts { db, sessions: HashMap::new(), fails: HashMap::new(), syslog })
+        Ok(Accounts { db, sessions: HashMap::new(), fails: HashMap::new(), wrong: HashMap::new(), syslog })
     }
 
     /// A value that belongs to this firewall alone, not to a pair.
@@ -424,6 +441,68 @@ impl Accounts {
         }
         self.fails.insert(key.into(), (count + 1, now + LOCK_SECONDS));
         Ok(())
+    }
+
+    /// Counts wrong logins of an address. Returns whether it is an attacker.
+    pub fn is_guessing(&mut self, source: &str, now: u64) -> bool {
+        self.wrong.retain(|_, (_, until)| *until > now);
+        let (count, _) = self.wrong.entry(source.into()).or_insert((0, now + WRONG_SECONDS));
+        *count += 1;
+        let enough = *count >= WRONG_LOGINS;
+        if enough {
+            self.wrong.remove(source);
+        }
+        enough
+    }
+
+    /// The blocked addresses.
+    pub fn blocks(&self, now: u64) -> Result<Vec<Block>> {
+        let mut q = self.db.prepare("SELECT address, reason, source, until FROM block WHERE until > ?1 ORDER BY address")?;
+        let rows = q.query_map([now], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, String>(2)?, r.get(3)?)))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (address, reason, source, until) = row?;
+            let source = serde_json::from_value(source.into()).map_err(|e| Error::Database(e.to_string()))?;
+            out.push(Block { address, reason, source, until });
+        }
+        Ok(out)
+    }
+
+    /// Blocks an address, or for longer if it is already. Records it if it is
+    /// new and not from an administrator.
+    pub fn block(&mut self, b: &Block, now: u64) -> Result<()> {
+        self.db.execute("DELETE FROM block WHERE until <= ?1", [now])?;
+        let manual = b.source == Source::Administrator;
+        let q = self.db.query_row("SELECT until FROM block WHERE address = ?1", [&b.address], |r| r.get::<_, u64>(0));
+        let old = q.optional()?;
+        // The rest of the time is not exact.
+        if !manual && old.is_some_and(|o| o + 60 >= b.until) {
+            return Ok(());
+        }
+        let automatic = "SELECT count(*) FROM block WHERE source <> 'administrator'";
+        if !manual && old.is_none() && self.db.query_row(automatic, [], |r| r.get::<_, u32>(0))? >= MAX_BLOCKS {
+            return Ok(());
+        }
+        put_block(&self.db, b)?;
+        if !manual && old.is_none() {
+            self.event(Severity::Notice, "address blocked", &format!("{}: {}", b.address, b.reason))?;
+        }
+        Ok(())
+    }
+
+    pub fn unblock(&mut self, address: &str) -> Result<bool> {
+        self.wrong.remove(address);
+        Ok(self.db.execute("DELETE FROM block WHERE address = ?1", [address])? > 0)
+    }
+
+    /// Takes over the list of the active firewall.
+    pub fn replace_blocks(&mut self, all: &[Block]) -> Result<()> {
+        let t = self.db.transaction()?;
+        t.execute("DELETE FROM block", [])?;
+        for b in all {
+            put_block(&t, b)?;
+        }
+        Ok(t.commit()?)
     }
 
     /// Takes one try back, because it was no wrong guess.
@@ -687,6 +766,29 @@ mod tests {
     use super::*;
 
     const PW: &str = "correct horse battery";
+
+    #[test]
+    fn blocked_addresses() {
+        let mut a = Accounts::open(Path::new(":memory:"), Arc::default()).unwrap();
+        let b = |address: &str, source, until| Block { address: address.into(), reason: "why".into(), source, until };
+        a.block(&b("192.0.2.1", Source::Scan, 1000), 0).unwrap();
+        a.block(&b("192.0.2.1", Source::Sites, 1030), 0).unwrap();
+        assert_eq!(a.blocks(0).unwrap(), [b("192.0.2.1", Source::Scan, 1000)], "nearly the same");
+        a.block(&b("192.0.2.1", Source::Sites, 5000), 0).unwrap();
+        a.block(&b("192.0.2.0/24", Source::Administrator, 500), 0).unwrap();
+        assert_eq!(a.blocks(0).unwrap().len(), 2);
+        assert_eq!(a.blocks(500).unwrap(), [b("192.0.2.1", Source::Sites, 5000)]);
+        assert_eq!(a.audit_log(9).unwrap().iter().filter(|e| e.action == "address blocked").count(), 1);
+        a.block(&b("192.0.2.1", Source::Administrator, 700), 0).unwrap();
+        assert_eq!(a.blocks(600).unwrap()[0].until, 700, "an administrator decides");
+        assert!(a.unblock("192.0.2.1").unwrap() && !a.unblock("192.0.2.1").unwrap());
+        a.replace_blocks(&[b("192.0.2.7", Source::Login, 900)]).unwrap();
+        assert_eq!(a.blocks(0).unwrap(), [b("192.0.2.7", Source::Login, 900)]);
+
+        assert_eq!((0..20).filter(|_| a.is_guessing("192.0.2.9", 0)).count(), 1);
+        assert!(!(0..19).any(|_| a.is_guessing("192.0.2.9", 10)));
+        assert!(!a.is_guessing("192.0.2.9", 10 + WRONG_SECONDS), "long ago");
+    }
 
     fn open() -> Accounts {
         let mut a = Accounts::open(Path::new(":memory:"), Arc::default()).unwrap();

@@ -128,18 +128,23 @@ Policies > Protection:
 - Block attackers: CrowdSec reads the requests to your web sites. Scans, guessed
   passwords and known attacks get an address blocked in all zones, for some hours.
   Monitor > Blocked shows who and why, and can block or unblock by hand.
+- Block port scans: who tries 20 closed ports within a minute, in the zones you choose.
+  Senders can be forged, so list what must always work under Never block.
+- Block failed logins: after 20 wrong logins to the firewall or the VPN portal within an
+  hour.
 - Limits: new sessions per second and open sessions, for each source address. A commit
   starts counting again.
-- Never block: addresses that neither counts for. The firewall and its gateways are
-  always spared.
+- Never block: addresses that neither counts for. The firewall, its gateways and
+  the networks of interfaces without a zone are always spared.
+
+A block also ends the sessions that are open. The list survives a restart, and a pair
+shares it.
 
 "Look for attacks" in a site turns on the web application firewall. It refuses requests
 that use known weaknesses, and requests over 10 MB. While it does not run, the site
 answers 503.
 
-The rules are part of each release, and the firewall sends nothing to CrowdSec. After a
-start of the machine it takes some seconds until blocked addresses are known again. In a
-pair, each firewall has its own list.
+The rules are part of each release, and the firewall sends nothing to CrowdSec.
 
 ## OSPF
 Add interfaces and tunnels under Network > OSPF interfaces. They need a zone. Networks

@@ -8,6 +8,7 @@
 use crate::{
     accounts::{PairKey, Shared, random_text},
     api::App,
+    guard::Block,
     ha, leases,
     model::Config,
     proxy, release,
@@ -53,6 +54,9 @@ pub struct Report {
     /// Hash of the certificates from ACME.
     #[serde(default)]
     pub acme: String,
+    /// Hash of the blocked addresses.
+    #[serde(default)]
+    pub blocks: String,
 }
 
 /// The answer has only what is newer than what the question reported.
@@ -65,6 +69,8 @@ pub struct Answer {
     leases: Option<String>,
     #[serde(default)]
     acme: Option<String>,
+    #[serde(default)]
+    blocks: Option<Vec<Block>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -149,6 +155,10 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+fn hash_blocks(all: &[Block]) -> String {
+    hex(&hash(&serde_json::to_string(all).unwrap_or_default()))
+}
+
 fn hash(text: &str) -> [u8; 32] {
     Sha256::digest(text.as_bytes()).into()
 }
@@ -164,6 +174,7 @@ fn leases_of_kea() -> String {
 fn report<A: Apply>(app: &App<A>, store: Option<&mut Store<A>>, config: &Config, leases: &str) -> Result<Report, String> {
     let accounts = lock(&app.accounts);
     let (node, revision) = (accounts.node().map_err(|e| e.to_string())?, accounts.revision().map_err(|e| e.to_string())?);
+    let blocks = hash_blocks(&accounts.blocks(now()).map_err(|e| e.to_string())?);
     drop(accounts);
     let (active, version) = match store {
         Some(s) => (s.system().active(), s.settled().map_err(|e| e.to_string())?),
@@ -180,6 +191,7 @@ fn report<A: Apply>(app: &App<A>, store: Option<&mut Store<A>>, config: &Config,
         accounts: revision,
         leases: hex(&hash(leases)),
         acme: hex(&hash(&proxy::acme_store())),
+        blocks,
     })
 }
 
@@ -216,7 +228,9 @@ pub fn answer<A: Apply>(app: &App<A>, theirs: &Report) -> Result<Answer, String>
     let shared = (report.accounts > theirs.accounts).then(|| lock(&app.accounts).shared().map_err(|e| e.to_string()));
     let leases = (report.active && !kea.is_empty() && report.leases != theirs.leases).then_some(kea);
     let acme = Some(proxy::acme_store()).filter(|a| report.active && !a.is_empty() && hex(&hash(a)) != theirs.acme);
-    Ok(Answer { report, version, accounts: shared.transpose()?, leases, acme })
+    let blocks = lock(&app.accounts).blocks(now()).map_err(|e| e.to_string())?;
+    let blocks = Some(blocks).filter(|b| report.active && hash_blocks(b) != theirs.blocks);
+    Ok(Answer { report, version, accounts: shared.transpose()?, leases, acme, blocks })
 }
 
 /// A code with which another firewall can join for some minutes.
@@ -437,6 +451,9 @@ fn take<A: Apply>(app: &App<A>, m: &mut Memory, a: Answer, mine: &Report) -> Res
     }
     if let Some(text) = a.acme.as_ref().filter(|_| !mine.active) {
         lock(&app.store).system().import_acme(text)?;
+    }
+    if let Some(all) = a.blocks.as_ref().filter(|_| !mine.active) {
+        lock(&app.accounts).replace_blocks(all).map_err(|e| e.to_string())?;
     }
     let id = a.report.version.unwrap_or_default();
     let Some(v) = a.version.filter(|_| m.failed.is_none_or(|(old, at)| old != id || at + RETRY <= now())) else {

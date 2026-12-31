@@ -1,18 +1,22 @@
 //! Finds attackers and keeps them out.
 //!
-//! CrowdSec reads the log of web sites and decides who is an attacker. This
-//! module asks it for the decisions, and the ruleset drops those addresses. It
-//! also stands between Traefik and the web application firewall of CrowdSec,
-//! because the two speak different protocols.
+//! phoenixd has one list of blocked addresses, and the ruleset drops their
+//! packets. They come from CrowdSec, which reads the log of web sites, from
+//! the ruleset, which notices port scans, from failed logins to the firewall
+//! itself, and from administrators. The active firewall of a pair sends the
+//! list to the other one.
+//!
+//! This module also stands between Traefik and the web application firewall of
+//! CrowdSec, because the two speak different protocols.
 
-use crate::{model::*, nft::expand, requests};
+use crate::{accounts::Accounts, model::*, nft::expand, requests, store::now, system};
 use axum::{
     Router,
     body::Bytes,
     extract::DefaultBodyLimit,
     http::{HeaderMap, StatusCode},
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeSet,
@@ -20,6 +24,7 @@ use std::{
     net::{Ipv4Addr, SocketAddr, TcpStream},
     path::Path,
     process::Command,
+    sync::{Mutex, MutexGuard, PoisonError},
     time::Duration,
 };
 
@@ -85,8 +90,8 @@ pub fn files(c: &Config, rules: &str, dir: &Path) -> Vec<(&'static str, String)>
     vec![("config.yaml", config.to_string()), ("sources.yaml", sources), ("profiles.yaml", profile.to_string())]
 }
 
-/// Addresses that are never dropped: those of the firewall, of its gateways,
-/// and what the configuration lists.
+/// Addresses that are never dropped: those of the firewall, of its gateways, of
+/// networks for management, and what the configuration lists.
 pub fn spared(c: &Config) -> Vec<Range> {
     let one = |a: Ipv4Addr| Range { first: a, last: a };
     let own = c.interfaces.iter().flat_map(|i| [i.address, i.second_address]).flatten().map(|a| one(a.addr));
@@ -96,61 +101,140 @@ pub fn spared(c: &Config) -> Vec<Range> {
         AddressValue::Network(r) | AddressValue::Range(r) => Some(r),
         AddressValue::Mac(_) => None,
     });
+    // Without a zone it is for management, where a wrong password must not lock
+    // everyone out.
+    let management = c.interfaces.iter().filter(|i| i.zone.is_none()).filter_map(|i| Some(i.address?.range()));
+    let own = own.chain(management).chain([Range { first: Ipv4Addr::new(127, 0, 0, 0), last: Ipv4Addr::new(127, 255, 255, 255) }]);
     own.chain(c.routes.iter().map(|r| one(r.gateway))).chain(listed).collect()
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
-pub struct Decision {
+/// Who put an address on the list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Source {
+    Administrator,
+    /// Requests to web sites.
+    Sites,
+    /// Port scans.
+    Scan,
+    /// Failed logins to the firewall.
+    Login,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Block {
     /// An address or a network.
     pub address: String,
     /// The rule that was broken, or what an administrator wrote.
     pub reason: String,
-    pub manual: bool,
-    /// Such as `3h59m53s`.
-    pub remaining: String,
-    /// False if the configuration spares this address.
-    pub blocked: bool,
+    pub source: Source,
+    /// Seconds since 1970.
+    pub until: u64,
 }
 
-fn range(text: &str) -> Option<Range> {
+pub fn range(text: &str) -> Option<Range> {
     if text.contains('/') { Some(text.parse::<Cidr>().ok()?.range()) } else { text.parse().ok().map(|a| Range { first: a, last: a }) }
 }
 
-fn read_decisions(c: &Config, v: &Value) -> Vec<Decision> {
-    let spared = spared(c);
+/// Whether the configuration never blocks this.
+pub fn is_spared(spared: &[Range], r: Range) -> bool {
+    spared.iter().any(|s| s.overlaps(r))
+}
+
+/// Seconds of a time such as `3h59m53.2s`.
+fn seconds(text: &str) -> Option<u64> {
+    let mut sum = 0.0;
+    let mut rest = text;
+    while !rest.is_empty() {
+        let end = rest.find(|c: char| !c.is_ascii_digit() && c != '.')?;
+        let (n, tail) = (rest[..end].parse::<f64>().ok()?, &rest[end..]);
+        let unit = &tail[..tail.find(|c: char| c.is_ascii_digit()).unwrap_or(tail.len())];
+        sum += n * match unit {
+            "h" => 3600.0,
+            "m" => 60.0,
+            "s" => 1.0,
+            _ => 0.0,
+        };
+        rest = &tail[unit.len()..];
+    }
+    Some(sum as u64)
+}
+
+fn read_decisions(v: &Value, now: u64) -> Vec<Block> {
     // The answer is null when there are none.
     let all = v.as_array().into_iter().flatten().filter(|d| d["type"] == "ban");
-    let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
-    let mut out: Vec<_> = all
-        .filter_map(|d| {
-            let r = range(d["value"].as_str()?)?;
-            Some(Decision {
-                address: text(&d["value"]),
-                reason: text(&d["scenario"]),
-                manual: d["origin"] == "cscli",
-                remaining: text(&d["duration"]),
-                blocked: !spared.iter().any(|s| s.overlaps(r)),
-            })
-        })
-        .collect();
-    out.sort_by(|a, b| a.address.cmp(&b.address));
-    out.dedup_by(|a, b| a.address == b.address);
-    out
+    let read = |d: &Value| {
+        let address = d["value"].as_str().filter(|a| range(a).is_some())?.to_string();
+        let reason = d["scenario"].as_str().unwrap_or_default().to_string();
+        Some(Block { address, reason, source: Source::Sites, until: now + seconds(d["duration"].as_str()?)? })
+    };
+    all.filter_map(read).collect()
 }
 
 /// What CrowdSec has decided so far.
-pub fn decisions(c: &Config, key: &str) -> Result<Vec<Decision>, String> {
+fn decisions(key: &str, now: u64) -> Result<Vec<Block>, String> {
     let head = format!("GET /v1/decisions?type=ban HTTP/1.0\r\nHost: localhost\r\nX-Api-Key: {key}\r\nUser-Agent: phoenix/1\r\n\r\n");
     let (status, body) = ask(DECISIONS, head.as_bytes(), Duration::from_secs(2))?;
     if status != 200 {
         return Err(format!("CrowdSec answers {status}"));
     }
-    Ok(read_decisions(c, &serde_json::from_slice(&body).map_err(|e| format!("CrowdSec: {e}"))?))
+    Ok(read_decisions(&serde_json::from_slice(&body).map_err(|e| format!("CrowdSec: {e}"))?, now))
 }
 
 /// The addresses to drop.
-pub fn blocked(all: &[Decision]) -> BTreeSet<Range> {
-    all.iter().filter(|d| d.blocked).filter_map(|d| range(&d.address)).collect()
+pub fn dropped(c: &Config, all: &BTreeSet<Range>) -> BTreeSet<Range> {
+    let spared = spared(c);
+    all.iter().copied().filter(|r| !is_spared(&spared, *r)).collect()
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Held from a question to CrowdSec until its answer is on the list, so an
+/// address that is unblocked meanwhile does not come back.
+static ASKING: Mutex<()> = Mutex::new(());
+
+/// Puts those on the list whom CrowdSec or the ruleset has found.
+pub fn follow(c: &Config, accounts: &Mutex<Accounts>) -> Result<(), String> {
+    let _asking = lock(&ASKING);
+    let mut found = Vec::new();
+    let mut errors = Vec::new();
+    if c.protection.block_attackers && is_on(c) {
+        match decisions(&key(RUN.as_ref()), now()) {
+            Ok(all) => found = all,
+            Err(e) => errors.push(e),
+        }
+    }
+    if c.protection.block_scans {
+        let until = now() + u64::from(c.protection.block_hours) * 3600;
+        match system::take_scanners() {
+            Ok(all) => found.extend(all.into_iter().map(|a| Block {
+                address: a.to_string(),
+                reason: "port scan".into(),
+                source: Source::Scan,
+                until,
+            })),
+            Err(e) => errors.push(e),
+        }
+    }
+    let mut accounts = lock(accounts);
+    for b in &found {
+        accounts.block(b, now()).map_err(|e| e.to_string())?;
+    }
+    if errors.is_empty() { Ok(()) } else { Err(errors.join(", ")) }
+}
+
+/// Takes an address from the list. Returns whether it was there.
+pub fn unblock(c: &Config, accounts: &Mutex<Accounts>, address: &str) -> Result<bool, String> {
+    let _asking = lock(&ASKING);
+    let there = lock(accounts).unblock(address).map_err(|e| e.to_string())?;
+    if c.protection.block_attackers && is_on(c) {
+        let kind = if address.contains('/') { "--range" } else { "--ip" };
+        // Otherwise it would put the address there again.
+        cscli(&["decisions", "delete", kind, address]).map_err(|e| format!("CrowdSec: {e}"))?;
+    }
+    Ok(there)
 }
 
 /// One request to a service of this machine. Returns the status and the body.
@@ -175,25 +259,14 @@ pub fn key(run: &Path) -> String {
     std::fs::read_to_string(run.join(DIR).join("key")).unwrap_or_default().trim().into()
 }
 
-fn cscli(run: &Path, args: &[&str]) -> Result<(), String> {
-    let config = run.join(DIR).join("config.yaml");
+fn cscli(args: &[&str]) -> Result<(), String> {
     let out = Command::new("runuser")
         .args(["-u", "crowdsec", "--", "cscli", "-c"])
-        .arg(config)
+        .arg(Path::new(RUN).join(DIR).join("config.yaml"))
         .args(args)
         .output()
         .map_err(|e| format!("cscli: {e}"))?;
     if out.status.success() { Ok(()) } else { Err(String::from_utf8_lossy(&out.stderr).trim().to_string()) }
-}
-
-pub fn block(run: &Path, address: Cidr, hours: u32, reason: &str) -> Result<(), String> {
-    let (kind, value) = if address.len == 32 { ("--ip", address.addr.to_string()) } else { ("--range", address.network().to_string()) };
-    cscli(run, &["decisions", "add", kind, &value, "--duration", &format!("{hours}h"), &format!("--reason={reason}")])
-}
-
-pub fn unblock(run: &Path, address: Cidr) -> Result<(), String> {
-    let (kind, value) = if address.len == 32 { ("--ip", address.addr.to_string()) } else { ("--range", address.network().to_string()) };
-    cscli(run, &["decisions", "delete", kind, &value])
 }
 
 /// Turns the question of Traefik into one for CrowdSec. `None` if something is
@@ -247,16 +320,20 @@ mod tests {
     fn who_is_dropped() {
         let c: Config = serde_json::from_value(json!({
             "hostname": "fw",
-            "interfaces": [{"name": "eth2", "mode": "static", "address": "198.51.100.1/24"}],
+            "zones": [{"id": "wan", "name": "WAN"}],
+            "interfaces": [
+                {"name": "eth1", "mode": "static", "address": "10.9.0.1/24"},
+                {"name": "eth2", "zone": "wan", "mode": "static", "address": "198.51.100.1/24"}
+            ],
             "routes": [{"destination": "0.0.0.0/0", "gateway": "198.51.100.254"}],
             "addresses": [{"id": "office", "name": "Office", "type": "network", "value": "203.0.113.0/24"}],
             "protection": {"never_block": ["office"]}
         }))
         .unwrap();
-        let d = |value: &str, kind: &str| json!({"value": value, "type": kind, "scenario": "crowdsecurity/http-probing", "origin": "crowdsec", "duration": "3h"});
+        let d = |value: &str, kind: &str| json!({"value": value, "type": kind, "scenario": "crowdsecurity/http-probing", "origin": "crowdsec", "duration": "3h59m53.5s"});
         let all = json!([
             d("198.51.100.7", "ban"),
-            d("198.51.100.7", "ban"),
+            d("10.9.0.8", "ban"),
             d("198.51.100.254", "ban"),
             d("203.0.113.9", "ban"),
             d("203.0.112.0/22", "ban"),
@@ -264,11 +341,13 @@ mod tests {
             d("192.0.2.1", "captcha"),
             d("2001:db8::1", "ban")
         ]);
-        let all = read_decisions(&c, &all);
-        assert_eq!(all.len(), 5);
-        let drop: Vec<_> = blocked(&all).iter().map(ToString::to_string).collect();
+        let all = read_decisions(&all, 100);
+        assert_eq!((all.len(), all[0].until), (6, 100 + 4 * 3600 - 7));
+        let ranges = all.iter().filter_map(|b| range(&b.address)).collect();
+        let drop: Vec<_> = dropped(&c, &ranges).iter().map(ToString::to_string).collect();
         assert_eq!(drop, ["192.0.2.0-192.0.2.255", "198.51.100.7-198.51.100.7"]);
-        assert_eq!(read_decisions(&c, &Value::Null), []);
+        assert_eq!(read_decisions(&Value::Null, 0), []);
+        assert_eq!([seconds("1m"), seconds("250ms"), seconds("-3h"), seconds("5")], [Some(60), Some(0), None, None]);
     }
 
     #[test]

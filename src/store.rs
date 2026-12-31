@@ -7,7 +7,7 @@
 use crate::{devices::Device, model::Config};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fmt, fs,
     io::{self, Write},
     path::{Path, PathBuf},
@@ -46,6 +46,8 @@ pub trait Apply {
     fn set_node(&mut self, _node: u8) -> u8 {
         1
     }
+    /// The blocked addresses. New ones take effect at the next refresh.
+    fn set_blocked(&mut self, _all: BTreeSet<crate::model::Range>) {}
     /// Secrets of services. New ones take effect at the next refresh.
     fn set_secrets(&mut self, _s: Secrets) {}
     /// Takes the certificates that the active firewall got by ACME.
