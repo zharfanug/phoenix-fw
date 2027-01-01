@@ -20,7 +20,7 @@ a { color: var(--link); }
 /* The frame: bar, menu, page, state. */
 .app { height: 100dvh; display: flex; flex-direction: column; }
 .topbar { display: flex; align-items: stretch; gap: 4px; background: var(--ink); color: var(--ink-text); padding: 0 14px; height: 50px; flex: none; }
-.brand { display: flex; align-items: center; gap: 9px; width: 164px; color: inherit; text-decoration: none; font-size: 15px; font-weight: 650; letter-spacing: .2px; }
+.brand { display: flex; align-items: center; gap: 9px; width: 202px; color: inherit; text-decoration: none; font-size: 15px; font-weight: 650; letter-spacing: .2px; }
 .mark { width: 24px; height: 24px; } .mark .m1 { fill: var(--ember, #ff7a33); } .mark .m2 { fill: #ffd2a8; }
 .topbar nav { display: flex; }
 .topbar nav a { display: flex; align-items: center; padding: 3px 15px 0; color: var(--ink-dim); text-decoration: none; font-weight: 550; border-bottom: 3px solid transparent; }
@@ -40,6 +40,10 @@ a { color: var(--link); }
 .side a small { margin-left: auto; color: var(--dim); font-weight: 400; }
 .side.short { width: 52px; } .side.short h2 { height: 1px; margin: 8px 10px; padding: 0; overflow: hidden; background: var(--line); color: transparent; } .side.short h2:first-child { display: none; }
 .side.short a { justify-content: center; padding: 9px 3px 9px 0; } .side.short a span, .side.short a small { display: none; } .side.short a svg { width: 18px; height: 18px; }
+/* A tab on the edge of the side menu, halfway down. */
+.body { position: relative; }
+.shrink { position: absolute; z-index: 2; top: 50%; left: 215px; translate: 0 -50%; width: 14px; height: 52px; padding: 0; display: grid; place-items: center; border-left: 0; border-radius: 0 6px 6px 0; color: var(--dim); }
+.shrink.short { left: 51px; } .shrink:hover { color: var(--accent); background: var(--hover); } .shrink svg { width: 13px; height: 13px; }
 .app main { flex: 1; min-width: 0; overflow: auto; padding: 14px 16px; }
 .app main:has(> .fill):not(:has(> .fill ~ :not(dialog))) { overflow: hidden; }
 .foot { display: flex; align-items: center; gap: 4px 18px; flex-wrap: wrap; background: var(--ink); color: var(--ink-dim); padding: 4px 14px; font-size: 12px; flex: none; }
@@ -90,6 +94,11 @@ tbody tr[aria-selected=true] { background: var(--chosen); }
 .scroll tr:last-child td { border-bottom: 0; }
 tr.off td:not(.keep) { color: var(--dim); } tr.off td:not(.keep) > * { opacity: .5; } .off .name { font-style: italic; } .button.off { opacity: .5; }
 tr.unused td, tr.unused td.main { background: light-dark(#fff6d9, #352e17); }
+.heading { display: inline-flex; align-items: center; gap: 2px; } .heading button { display: inline-flex; border: 0; background: none; padding: 1px; min-height: 0; border-radius: 3px; opacity: 0; } .heading svg { width: 13px; height: 13px; }
+th:hover .heading button { opacity: 1; } .heading button:hover { background: var(--line); }
+.columns { position: fixed; inset: auto; margin: 0; padding: 6px; min-width: 190px; max-height: min(560px, 80vh); overflow-y: auto; background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 8px 28px #0005; }
+.columns label { display: flex; align-items: center; gap: 6px; padding: 4px 9px; border-radius: 4px; cursor: pointer; } .columns label:hover { background: var(--hover); } .columns button { width: 100%; margin-top: 6px; }
+.with-icon { display: inline-flex; align-items: center; gap: 6px; }
 td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
 td.actions { white-space: nowrap; text-align: right; }
 .log td { white-space: nowrap; }
@@ -193,7 +202,6 @@ td.main { position: sticky; left: 0; background: inherit; min-width: 130px; } th
 
 /* The menu of narrow screens */
 .open-menu { display: none; }
-.shrink { align-self: center; display: inline-flex; padding: 7px; margin: 0 4px 0 -6px; background: none; border-color: transparent; color: var(--ink-text); } .shrink:hover:not(:disabled) { background: #ffffff14; border-color: transparent; }
 #drawer { position: fixed; inset: 0 auto 0 0; width: min(290px, 84vw); height: 100dvh; max-height: none; margin: 0; padding: 10px 0; border: 0; overflow-y: auto; background: var(--panel); color: var(--text); box-shadow: 0 0 50px #000a; }
 #drawer::backdrop { background: #0b0e1399; }
 #drawer a, #drawer summary { display: flex; align-items: center; gap: 11px; min-height: 42px; padding: 0 18px; color: inherit; text-decoration: none; cursor: pointer; }
@@ -205,7 +213,6 @@ td.main { position: sticky; left: 0; background: inherit; min-width: 130px; } th
 /* Tablets and small windows: the side menu keeps only its icons. */
 @media (max-width: 1100px) {
   .s4, .s6, .s8 { grid-column: span 12; } .brand span { display: none; } .brand { width: auto; margin-right: 8px; } .topbar nav a { padding-inline: 9px; }
-  .shrink { display: none; }
 }
 @media (min-width: 641px) and (max-width: 1100px) { .s4 { grid-column: span 6; } .s4:nth-child(3) { grid-column: span 12; } }
 @media (max-width: 800px) {
@@ -237,6 +244,7 @@ td.main { position: sticky; left: 0; background: inherit; min-width: 130px; } th
 }
 /* Fingers need more room than a mouse. 16px keeps iPhones from zooming in. */
 @media (pointer: coarse) {
+  .heading button { opacity: 1; } .columns label { padding-block: 9px; }
   button, .button, select, input:not([type=checkbox], [type=radio]) { min-height: 38px; } input, select, textarea { font-size: 16px !important; }
   td button, button.link { min-height: 30px; } .picks label { padding-block: 8px; } .pick input, .picks input { width: 19px; height: 19px; } .switch { min-height: 0; }
   .colors label { width: 38px; height: 38px; }

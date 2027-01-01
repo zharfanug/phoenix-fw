@@ -1,6 +1,9 @@
 <script lang="ts">
   import FileSearch from "@lucide/svelte/icons/search";
   import Cell from "../lib/Cell.svelte";
+  import { Columns } from "../lib/columns.svelte";
+  import ColumnMenu from "../lib/ColumnMenu.svelte";
+  import Heading from "../lib/Heading.svelte";
   import Dialog from "../lib/Dialog.svelte";
   import Zone from "../lib/Zone.svelte";
   import { call, errorText, size, when } from "../lib/api";
@@ -29,6 +32,26 @@
     sent: number;
     received: number;
   }
+  const columns = new Columns(
+    () => "traffic",
+    () => [
+      { key: "start", label: "Start" },
+      { key: "end", label: "End", off: true },
+      { key: "length", label: "Length" },
+      { key: "from", label: "From zone" },
+      { key: "source", label: "Source" },
+      { key: "source_port", label: "Source port", off: true },
+      { key: "seen", label: "Seen outside as", off: true },
+      { key: "to", label: "To zone" },
+      { key: "destination", label: "Destination" },
+      { key: "service", label: "Service" },
+      { key: "app", label: "Application" },
+      { key: "action", label: "Action" },
+      { key: "rule", label: "Rule" },
+      { key: "sent", label: "Sent" },
+      { key: "received", label: "Received" },
+    ],
+  );
   const PAGE = 100;
   const empty = { source: "", destination: "", port: "", protocol: "", app: "", host: "", action: "", rule: "", from: "", to: "", since: "", until: "" };
   let filter = $state({ ...empty });
@@ -89,6 +112,7 @@
   <h1>Traffic</h1>
   <span class="dim">Sessions of rules that log. The oldest are deleted when the log is full.</span>
   <span class="space"></span>
+  <ColumnMenu {columns} />
   <label><input type="checkbox" bind:checked={live} /> Refresh every 3 s</label>
 </div>
 
@@ -121,24 +145,27 @@
   {#if list.length}
     <table>
       <thead>
-        <tr><th><span class="hidden">Details</span></th><th>Start</th><th>Length</th><th>From</th><th>Source</th><th>To</th><th>Destination</th><th>Service</th><th>Application</th><th>Action</th><th>Rule</th><th class="num">Sent</th><th class="num">Received</th></tr>
+        <tr><th><span class="hidden">Details</span></th><Heading {columns} key="start" label="Start" /><Heading {columns} key="end" label="End" /><Heading {columns} key="length" label="Length" /><Heading {columns} key="from" label="From" /><Heading {columns} key="source" label="Source" /><Heading {columns} key="source_port" label="Source port" /><Heading {columns} key="seen" label="Seen outside as" /><Heading {columns} key="to" label="To" /><Heading {columns} key="destination" label="Destination" /><Heading {columns} key="service" label="Service" /><Heading {columns} key="app" label="Application" /><Heading {columns} key="action" label="Action" /><Heading {columns} key="rule" label="Rule" /><Heading {columns} key="sent" label="Sent" class="num" /><Heading {columns} key="received" label="Received" class="num" /></tr>
       </thead>
       <tbody>
         {#each list as e (e.id)}
           <tr>
             <td><button class="icon" aria-label="Details" title="Details" onclick={() => (detail = e)}><FileSearch /></button></td>
-            <td class="nowrap">{when(e.start)}</td>
-            <td class="dim nowrap">{length(e)}</td>
-            <td><Zone name={e.from} /></td>
-            <td><button class="link" title="Show only this source" onclick={() => only({ source: e.source })}>{e.source}</button></td>
-            <td><Zone name={e.to} /></td>
-            <td><button class="link" title="Show only this destination" onclick={() => only({ destination: e.destination })}>{e.destination}</button> <span class="dim">{nat(e.nat_destination, e.nat_destination_port)}</span></td>
-            <td>{e.protocol}{e.destination_port ? `/${e.destination_port}` : ""}</td>
-            <td>{#if e.app}<button class="link" title="Show only this application" onclick={() => only({ app: e.app! })}>{appName(e.app)}</button>{/if} <span class="dim">{e.host ?? ""}</span></td>
-            <td><Cell field={verdict} item={{ action: e.action }} /></td>
-            <td><button class="link" title="Show only this rule" onclick={() => only({ rule: e.rule })}>{e.rule}</button></td>
-            <td class="num" title={e.open ? "Known when the session ends" : ""}>{e.open ? "–" : size(e.sent)}</td>
-            <td class="num">{e.open ? "–" : size(e.received)}</td>
+            {#if columns.shows("start")}<td class="nowrap">{when(e.start)}</td>{/if}
+            {#if columns.shows("end")}<td class="nowrap">{e.open || e.end === null ? "" : when(e.end)}</td>{/if}
+            {#if columns.shows("length")}<td class="dim nowrap">{length(e)}</td>{/if}
+            {#if columns.shows("from")}<td><Zone name={e.from} /></td>{/if}
+            {#if columns.shows("source")}<td><button class="link" title="Show only this source" onclick={() => only({ source: e.source })}>{e.source}</button></td>{/if}
+            {#if columns.shows("source_port")}<td>{e.source_port || ""}</td>{/if}
+            {#if columns.shows("seen")}<td>{nat(e.nat_source, e.nat_source_port).slice(2)}</td>{/if}
+            {#if columns.shows("to")}<td><Zone name={e.to} /></td>{/if}
+            {#if columns.shows("destination")}<td><button class="link" title="Show only this destination" onclick={() => only({ destination: e.destination })}>{e.destination}</button> <span class="dim">{nat(e.nat_destination, e.nat_destination_port)}</span></td>{/if}
+            {#if columns.shows("service")}<td>{e.protocol}{e.destination_port ? `/${e.destination_port}` : ""}</td>{/if}
+            {#if columns.shows("app")}<td>{#if e.app}<button class="link" title="Show only this application" onclick={() => only({ app: e.app! })}>{appName(e.app)}</button>{/if} <span class="dim">{e.host ?? ""}</span></td>{/if}
+            {#if columns.shows("action")}<td><Cell field={verdict} item={{ action: e.action }} /></td>{/if}
+            {#if columns.shows("rule")}<td><button class="link" title="Show only this rule" onclick={() => only({ rule: e.rule })}>{e.rule}</button></td>{/if}
+            {#if columns.shows("sent")}<td class="num" title={e.open ? "Known when the session ends" : ""}>{e.open ? "–" : size(e.sent)}</td>{/if}
+            {#if columns.shows("received")}<td class="num">{e.open ? "–" : size(e.received)}</td>{/if}
           </tr>
         {/each}
       </tbody>

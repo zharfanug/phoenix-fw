@@ -1,5 +1,8 @@
 <script lang="ts">
   import { call, errorText, size, when } from "../lib/api";
+  import { Columns } from "../lib/columns.svelte";
+  import ColumnMenu from "../lib/ColumnMenu.svelte";
+  import Heading from "../lib/Heading.svelte";
   import { session } from "../lib/state.svelte";
 
   interface Entry {
@@ -16,6 +19,20 @@
     agent: string;
     server: string;
   }
+  const columns = new Columns(
+    () => "requests",
+    () => [
+      { key: "time", label: "Time" },
+      { key: "client", label: "Client" },
+      { key: "site", label: "Site" },
+      { key: "request", label: "Request" },
+      { key: "status", label: "Status" },
+      { key: "size", label: "Size" },
+      { key: "took", label: "Took" },
+      { key: "server", label: "Server" },
+      { key: "program", label: "Program" },
+    ],
+  );
   const PAGE = 100;
   const empty = { client: "", site: "", host: "", path: "", status: "", method: "", since: "", until: "" };
   let filter = $state({ ...empty });
@@ -66,6 +83,7 @@
   <h1>Site requests</h1>
   <span class="dim">Requests to the web sites. The oldest are deleted when the log is full.</span>
   <span class="space"></span>
+  <ColumnMenu {columns} />
   <label><input type="checkbox" bind:checked={live} /> Refresh every 3 s</label>
 </div>
 
@@ -88,19 +106,21 @@
 <div class="scroll">
   {#if list.length}
     <table>
-      <thead><tr><th>Time</th><th>Client</th><th>Site</th><th>Request</th><th>Status</th><th>Size</th><th>Took</th><th>Server</th><th>Program</th></tr></thead>
+      <thead>
+        <tr><Heading {columns} key="time" label="Time" /><Heading {columns} key="client" label="Client" /><Heading {columns} key="site" label="Site" /><Heading {columns} key="request" label="Request" /><Heading {columns} key="status" label="Status" /><Heading {columns} key="size" label="Size" /><Heading {columns} key="took" label="Took" /><Heading {columns} key="server" label="Server" /><Heading {columns} key="program" label="Program" /></tr>
+      </thead>
       <tbody>
         {#each list as e (e.id)}
           <tr>
-            <td>{when(e.time)}</td>
-            <td><button class="link" title="Show only this client" onclick={() => only({ client: e.client })}>{e.client}</button></td>
-            <td>{e.site || "none"}</td>
-            <td>{e.method} <span class="dim">{e.host}</span>{e.path}</td>
-            <td class={e.status >= 400 ? "deny" : ""}>{e.status}</td>
-            <td>{size(e.size)}</td>
-            <td>{e.milliseconds} ms</td>
-            <td>{e.server || "this firewall"}</td>
-            <td class="dim">{e.agent}</td>
+            {#if columns.shows("time")}<td>{when(e.time)}</td>{/if}
+            {#if columns.shows("client")}<td><button class="link" title="Show only this client" onclick={() => only({ client: e.client })}>{e.client}</button></td>{/if}
+            {#if columns.shows("site")}<td>{e.site || "none"}</td>{/if}
+            {#if columns.shows("request")}<td>{e.method} <span class="dim">{e.host}</span>{e.path}</td>{/if}
+            {#if columns.shows("status")}<td class={e.status >= 400 ? "deny" : ""}>{e.status}</td>{/if}
+            {#if columns.shows("size")}<td>{size(e.size)}</td>{/if}
+            {#if columns.shows("took")}<td>{e.milliseconds} ms</td>{/if}
+            {#if columns.shows("server")}<td>{e.server || "this firewall"}</td>{/if}
+            {#if columns.shows("program")}<td class="dim">{e.agent}</td>{/if}
           </tr>
         {/each}
       </tbody>

@@ -1,5 +1,7 @@
 <script lang="ts">
   import { MediaQuery } from "svelte/reactivity";
+  import ChevronLeft from "@lucide/svelte/icons/chevron-left";
+  import ChevronRight from "@lucide/svelte/icons/chevron-right";
   import GitCommit from "@lucide/svelte/icons/git-commit-vertical";
   import KeyRound from "@lucide/svelte/icons/key-round";
   import LogOut from "@lucide/svelte/icons/log-out";
@@ -107,7 +109,6 @@
     {/if}
     <div class="topbar">
       <button class="open-menu" popovertarget="drawer" aria-label="Menu"><Menu /></button>
-      <button class="shrink" disabled={tab === "Dashboard"} aria-pressed={short} aria-label="Only icons in the side menu" title={short ? "Show the names in the side menu" : "Only icons in the side menu"} onclick={toggleSide}><Menu /></button>
       <a class="brand" href="#dashboard"><Mark /><span>Phoenix FW</span></a>
       <nav class="main-tabs" aria-label="Main">
         {#each Object.keys(menu) as t (t)}<a href="#{groups(t)[0]!.pages[0]![0]}" aria-current={t === tab}>{t}</a>{/each}
@@ -151,6 +152,9 @@
             {/each}
           {/each}
         </nav>
+        {#if !small.current}
+          <button class={["shrink", { short }]} aria-pressed={short} aria-label="Only icons in the side menu" title={short ? "Show the names" : "Only icons"} onclick={toggleSide}>{#if short}<ChevronRight />{:else}<ChevronLeft />{/if}</button>
+        {/if}
       {/if}
     <main {@attach stack}>
       {#if error}<p class="error" role="alert">{error}</p>{/if}

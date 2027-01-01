@@ -1060,7 +1060,7 @@ dependencies = [
 
 [[package]]
 name = "phoenixd"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "argon2",
  "aws-lc-rs",

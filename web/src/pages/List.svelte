@@ -13,6 +13,9 @@
   import Trash from "@lucide/svelte/icons/trash-2";
   import { call, counted, errorText, save } from "../lib/api";
   import Cell from "../lib/Cell.svelte";
+  import { Columns } from "../lib/columns.svelte";
+  import ColumnMenu from "../lib/ColumnMenu.svelte";
+  import Heading from "../lib/Heading.svelte";
   import Dialog from "../lib/Dialog.svelte";
   import Fields from "../lib/Fields.svelte";
   import { cell, describe, fromForm, itemName, newId, sections, toForm } from "../lib/sections";
@@ -21,7 +24,21 @@
   let { page }: { page: string } = $props();
   const section = $derived(sections[page]!);
   const items: Item[] = $derived(session.config[page] ?? []);
-  const columns = $derived(section.fields.filter((f) => !f.detail).filter((f) => f.key !== "tags" || items.some((i) => i.tags?.length)));
+  const main = $derived(section.fields[0]!.key);
+  const choice = new Columns(
+    () => page,
+    () => [
+      // Whether something is disabled shows in the whole row.
+      ...section.fields
+        .filter((f) => f.key !== main && f.key !== "disabled" && f.type !== "block" && f.type !== "password")
+        .map((f) => ({ key: f.key, label: f.label, off: f.detail || (f.key === "tags" && !items.some((i) => i.tags?.length)) })),
+      ...(page === "interfaces" ? [{ key: "link", label: "Link" }] : []),
+      ...(page === "policy" ? [{ key: "hits", label: "Hits" }] : []),
+    ],
+  );
+  const columns = $derived(section.fields.filter((f) => f.key === main || (choice.all.some((c) => c.key === f.key) && choice.shows(f.key))));
+  const link = $derived(page === "interfaces" && choice.shows("link"));
+  const hits = $derived(page === "policy" && choice.shows("hits"));
   /** Neighbours with the same heading. */
   const groups = $derived(columns.reduce<{ title?: string; span: number }[]>((all, f) => {
     const last = all.at(-1);
@@ -31,7 +48,6 @@
   }, []));
   const editable = $derived(session.canEdit(section));
   const canDisable = $derived(section.fields.some((f) => f.key === "disabled"));
-  const main = $derived(columns[0]!.key);
 
   let form = $state<Item>({});
   /** Position being edited, or -1 for a new item. */
@@ -42,8 +58,14 @@
   let unused = $state(false);
   /** Positions of the chosen rows. */
   let chosen = $state.raw<number[]>([]);
-  // Asks again after each commit.
-  const hits = $derived(page === "policy" ? (void session.status.running, call<Record<string, number>>("GET", "hits").then((r) => r.data)) : null);
+  /** Sessions of each rule since the firewall started. */
+  let used = $state.raw<Record<string, number> | null>(null);
+  $effect(() => {
+    // Asks again after each commit.
+    void session.status.running;
+    if (page !== "policy") return;
+    call<Record<string, number>>("GET", "hits").then((r) => (used = r.data), (e) => (error = errorText(e)));
+  });
 
   /** What the search looks at: the row as shown, and the addresses behind the names. */
   const words = $derived(items.map((x) => section.fields.map((f) => `${cell(f, x)} ${f.kind && Array.isArray(x[f.key]) ? x[f.key].map((id: string) => describe(f.kind!, id)).join(" ") : ""}`).join(" ").toLowerCase()));
@@ -139,13 +161,12 @@
         <tr>
           {#if editable}<th class="pick"><input type="checkbox" aria-label="Choose all" checked={chosen.length > 0 && chosen.length === shown.length} onchange={(e) => (chosen = e.currentTarget.checked ? shown.map((s) => s.i) : [])} /></th>{/if}
           {#if section.ordered}<th class="num pick">#</th>{/if}
-          {#each columns as f (f.key)}<th class={{ main: f.key === main }}>{f.short ?? f.label}</th>{/each}
-          {#if page === "interfaces"}<th>Link</th>{/if}
-          {#if hits}<th class="num" title="Sessions since the firewall started">Hits</th>{/if}
+          {#each columns as f (f.key)}<Heading columns={choice} label={f.short ?? f.label} class={{ main: f.key === main }} />{/each}
+          {#if link}<Heading columns={choice} label="Link" />{/if}
+          {#if hits}<Heading columns={choice} label="Hits" class="num" title="Sessions since the firewall started" />{/if}
         </tr>
       </thead>
       <tbody>
-        {#await hits then used}
         {#each shown as { item, i } (item.id ?? i)}
           <tr class={[color(item) && `c-${color(item)}`, { tinted: color(item), off: item.disabled, unused: unused && used && !used[item.id] }]} title={item.comment} aria-selected={chosen.includes(i)} onclick={(e) => editable && choose(i, e)}>
             {#if editable}<td class="keep pick"><input type="checkbox" aria-label="Choose {itemName(item)}" checked={chosen.includes(i)} onchange={() => toggle(i)} /></td>{/if}
@@ -157,17 +178,16 @@
                 {:else}<Cell field={f} {item} />{/if}
               </td>
             {/each}
-            {#if page === "interfaces"}{const up = $derived(session.adapters.find((a) => a.name === item.name)?.up)}<td><span class="verdict {up ? 'link-up' : 'link-down'}"><EthernetPort />{up ? "up" : "down"}</span></td>{/if}
+            {#if link}{const up = $derived(session.adapters.find((a) => a.name === item.name)?.up)}<td><span class="verdict {up ? 'link-up' : 'link-down'}"><EthernetPort />{up ? "up" : "down"}</span></td>{/if}
             {#if hits}<td class="num">{used ? (used[item.id] ?? 0).toLocaleString() : ""}</td>{/if}
           </tr>
         {/each}
-        {:catch e}<tr><td class="error" colspan="20">{errorText(e)}</td></tr>{/await}
         {#each text ? [] : spare as a (a.name)}
           <tr>
             {#if editable}<td></td>{/if}
             <td class="dim">{a.name}</td>
-            <td class="dim" colspan={columns.length - 1}>Not used. {#if editable}<button class="link" onclick={() => edit(-1, { name: a.name })}>Set up</button>{/if}</td>
-            <td><span class="verdict {a.up ? 'link-up' : 'link-down'}"><EthernetPort />{a.up ? "up" : "down"}</span></td>
+            <td class="dim" colspan={Math.max(1, columns.length - 1)}>Not used. {#if editable}<button class="link" onclick={() => edit(-1, { name: a.name })}>Set up</button>{/if}</td>
+            {#if link}<td><span class="verdict {a.up ? 'link-up' : 'link-down'}"><EthernetPort />{a.up ? "up" : "down"}</span></td>{/if}
           </tr>
         {/each}
         {#if page === "policy" && !text}
@@ -199,8 +219,9 @@
       {/if}
       <span class="line"></span>
     {/if}
+    <ColumnMenu columns={choice} />
     <button disabled={!shown.length} onclick={table}><Download />CSV</button>
-    {#if hits}<label><input type="checkbox" bind:checked={unused} />Highlight unused rules</label>{/if}
+    {#if page === "policy"}<label><input type="checkbox" bind:checked={unused} />Highlight unused rules</label>{/if}
     <span class="space"></span>
     {#if chosen.length > 1}<span class="dim">{chosen.length} chosen</span>{/if}
   </div>

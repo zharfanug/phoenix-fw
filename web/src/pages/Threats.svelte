@@ -1,5 +1,8 @@
 <script lang="ts">
   import { call, errorText, when } from "../lib/api";
+  import { Columns } from "../lib/columns.svelte";
+  import ColumnMenu from "../lib/ColumnMenu.svelte";
+  import Heading from "../lib/Heading.svelte";
   import { sections } from "../lib/sections";
   import Zone from "../lib/Zone.svelte";
   import { session } from "../lib/state.svelte";
@@ -20,6 +23,18 @@
     about: string;
   }
   type Rules = { on: boolean; rules: number; updated: number; error: string | null };
+  const columns = new Columns(
+    () => "threats",
+    () => [
+      { key: "time", label: "Time" },
+      { key: "zone", label: "Zone" },
+      { key: "rule", label: "Rule" },
+      { key: "number", label: "Number" },
+      { key: "source", label: "From" },
+      { key: "destination", label: "To" },
+      { key: "about", label: "About" },
+    ],
+  );
   const PAGE = 100;
   const empty = { address: "", rule: "", about: "", serious: "", since: "", until: "" };
   const getRules = () => call<Rules>("GET", "detection").then((r) => r.data);
@@ -81,6 +96,7 @@
     {/await}
   </span>
   <span class="space"></span>
+  <ColumnMenu {columns} />
   {#await rules then r}{#if r.on && mayEdit}<button disabled={busy} onclick={fetchRules}>Fetch rules now</button>{/if}{/await}
 </div>
 {#await rules then r}{#if r.error}<p class="error">Fetching the rules failed: {r.error}</p>{/if}{/await}
@@ -100,17 +116,19 @@
 <div class="scroll">
   {#if list.length}
     <table>
-      <thead><tr><th>Time</th><th>Zone</th><th>Rule</th><th>Number</th><th>From</th><th>To</th><th>About</th></tr></thead>
+      <thead>
+        <tr><Heading {columns} key="time" label="Time" /><Heading {columns} key="zone" label="Zone" /><Heading {columns} key="rule" label="Rule" /><Heading {columns} key="number" label="Number" /><Heading {columns} key="source" label="From" /><Heading {columns} key="destination" label="To" /><Heading {columns} key="about" label="About" /></tr>
+      </thead>
       <tbody>
         {#each list as e (e.id)}
           <tr>
-            <td>{when(e.time)}</td>
-            <td><Zone name={e.zone} /></td>
-            <td class={e.serious ? "deny" : ""}>{e.name} <span class="dim">{e.category}</span></td>
-            <td><button class="link" title="Show only this rule" onclick={() => only({ rule: String(e.rule) })}>{e.rule}</button></td>
-            <td><button class="link" title="Show only this address" onclick={() => only({ address: e.source })}>{e.source}</button>:{e.source_port}</td>
-            <td><button class="link" title="Show only this address" onclick={() => only({ address: e.destination })}>{e.destination}</button>:{e.destination_port} <span class="dim">{e.protocol}</span></td>
-            <td>{e.about}</td>
+            {#if columns.shows("time")}<td>{when(e.time)}</td>{/if}
+            {#if columns.shows("zone")}<td><Zone name={e.zone} /></td>{/if}
+            {#if columns.shows("rule")}<td class={e.serious ? "deny" : ""}>{e.name} <span class="dim">{e.category}</span></td>{/if}
+            {#if columns.shows("number")}<td><button class="link" title="Show only this rule" onclick={() => only({ rule: String(e.rule) })}>{e.rule}</button></td>{/if}
+            {#if columns.shows("source")}<td><button class="link" title="Show only this address" onclick={() => only({ address: e.source })}>{e.source}</button>:{e.source_port}</td>{/if}
+            {#if columns.shows("destination")}<td><button class="link" title="Show only this address" onclick={() => only({ address: e.destination })}>{e.destination}</button>:{e.destination_port} <span class="dim">{e.protocol}</span></td>{/if}
+            {#if columns.shows("about")}<td>{e.about}</td>{/if}
           </tr>
         {/each}
       </tbody>
