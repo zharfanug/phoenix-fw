@@ -8,7 +8,15 @@ interface Base {
   required?: boolean;
   /** Not shown in the table. */
   detail?: boolean;
+  /** Part of the form. Without any, the form is in one piece. */
+  tab?: string;
+  /** Heading over several columns of the table, and the name of this one below it. */
+  group?: string;
+  short?: string;
+  /** What the values are, for colours, icons and explanations. */
+  kind?: Kind;
 }
+export type Kind = "zone" | "address" | "service" | "app" | "category";
 export type Field = Base &
   (
     | { type: "text" | "number" | "password" | "flag" | "lines" | "block" }
@@ -19,7 +27,6 @@ export type Field = Base &
   );
 
 export interface Section {
-  tab: string;
   title: string;
   area: Area;
   fields: Field[];
@@ -48,12 +55,12 @@ export const vpnRole: Option = ["vpn", "vpn (only the VPN portal)"];
 const disabled: Field = { key: "disabled", label: "Disabled", type: "flag", detail: true };
 const comment: Field = { key: "comment", label: "Comment", type: "text", detail: true };
 const match: Field[] = [
-  { key: "from", label: "From zone", type: "many", options: zones, any: true },
-  { key: "to", label: "To zone", type: "many", options: zones, any: true },
-  { key: "source", label: "Source", type: "many", options: addresses, any: true },
-  { key: "destination", label: "Destination", type: "many", options: addresses, any: true },
-  { key: "services", label: "Service", type: "many", options: services, any: true },
+  { key: "from", label: "From zone", type: "many", options: zones, any: true, tab: "Source", group: "Source", short: "Zone", kind: "zone" },
+  { key: "source", label: "Source address", type: "many", options: addresses, any: true, tab: "Source", group: "Source", short: "Address", kind: "address" },
+  { key: "to", label: "To zone", type: "many", options: zones, any: true, tab: "Destination", group: "Destination", short: "Zone", kind: "zone" },
+  { key: "destination", label: "Destination address", type: "many", options: addresses, any: true, tab: "Destination", group: "Destination", short: "Address", kind: "address" },
 ];
+const service: Field = { key: "services", label: "Service", type: "many", options: services, any: true, tab: "Application and service", kind: "service" };
 const appFields: Field[] = [
   {
     key: "apps",
@@ -61,6 +68,8 @@ const appFields: Field[] = [
     type: "many",
     options: () => session.catalog.apps.map((a): Option => [a.id, a.category ? `${a.name} (${label(a.category)})` : `${a.name}, protocol`]),
     any: true,
+    tab: "Application and service",
+    kind: "app",
     hint: "Known after the first packets, which pass. Services are recognised by the host name in TLS, QUIC and HTTP. A protocol such as TLS includes every service that uses it.",
   },
   {
@@ -69,6 +78,8 @@ const appFields: Field[] = [
     type: "many",
     options: () => [...named("url_categories")(), ...session.catalog.categories.map((c): Option => [c, label(c)])],
     any: true,
+    tab: "Application and service",
+    kind: "category",
     hint: "Your own URL categories and the built-in ones. A rule with applications and categories needs both to match.",
   },
 ];
@@ -76,40 +87,39 @@ const matchAll = { from: ["any"], to: ["any"], source: ["any"], destination: ["a
 
 export const sections: Record<string, Section> = {
   policy: {
-    tab: "Policies",
     title: "Security",
     area: "policy",
     id: true,
     ordered: true,
     fresh: { ...matchAll, apps: ["any"], categories: ["any"], action: "allow", log: true },
     fields: [
-      name,
+      { ...name, tab: "General" },
+      { ...comment, tab: "General" },
+      { ...disabled, tab: "General" },
       ...match,
       ...appFields,
-      { key: "action", label: "Action", type: "pick", options: same("allow", "deny", "reject") },
-      { key: "log", label: "Log", type: "flag" },
-      disabled,
-      comment,
+      service,
+      { key: "action", label: "Action", type: "pick", options: same("allow", "deny", "reject"), tab: "Action", hint: "“deny” drops without an answer, “reject” tells the sender." },
+      { key: "log", label: "Log", type: "flag", tab: "Action", hint: "Show the sessions of this rule under Monitor > Traffic." },
     ],
   },
   nat: {
-    tab: "Policies",
     title: "NAT",
     area: "nat",
     id: true,
     ordered: true,
     fresh: matchAll,
     fields: [
-      name,
-      ...match,
-      { key: "snat", label: "New source", type: "text", hint: "“interface” or an address. Empty: unchanged." },
-      { key: "dnat", label: "New destination", type: "text", hint: "An address. Empty: unchanged." },
-      { key: "dnat_port", label: "New port", type: "number", hint: "Needs exactly one TCP or UDP service." },
-      disabled,
+      { ...name, tab: "General" },
+      { ...disabled, tab: "General" },
+      ...match.map((f) => ({ ...f, tab: "Original packet" })),
+      { ...service, tab: "Original packet" },
+      { key: "snat", label: "New source", type: "text", tab: "Translation", group: "Translation", short: "Source", hint: "“interface” or an address. Empty: unchanged." },
+      { key: "dnat", label: "New destination", type: "text", tab: "Translation", group: "Translation", short: "Destination", hint: "An address. Empty: unchanged." },
+      { key: "dnat_port", label: "New port", type: "number", tab: "Translation", group: "Translation", short: "Port", hint: "Needs exactly one TCP or UDP service." },
     ],
   },
   addresses: {
-    tab: "Objects",
     title: "Addresses",
     area: "objects",
     id: true,
@@ -121,18 +131,16 @@ export const sections: Record<string, Section> = {
       { key: "tags", label: "Tags", type: "lines", hint: "One per line." },
     ],
   },
-  address_groups: { tab: "Objects", title: "Address groups", area: "objects", id: true, fresh: { members: [] }, fields: [name, { key: "members", label: "Members", type: "many", options: addresses }] },
+  address_groups: { title: "Address groups", area: "objects", id: true, fresh: { members: [] }, fields: [name, { key: "members", label: "Members", type: "many", options: addresses, kind: "address" }] },
   services: {
-    tab: "Objects",
     title: "Services",
     area: "objects",
     id: true,
     fresh: { protocol: "tcp" },
     fields: [name, { key: "protocol", label: "Protocol", type: "pick", options: same("tcp", "udp", "icmp") }, { key: "ports", label: "Ports", type: "text", hint: "80,443,8000-8080. Empty: all." }],
   },
-  service_groups: { tab: "Objects", title: "Service groups", area: "objects", id: true, fresh: { members: [] }, fields: [name, { key: "members", label: "Members", type: "many", options: services }] },
+  service_groups: { title: "Service groups", area: "objects", id: true, fresh: { members: [] }, fields: [name, { key: "members", label: "Members", type: "many", options: services, kind: "service" }] },
   url_categories: {
-    tab: "Objects",
     title: "URL categories",
     area: "objects",
     id: true,
@@ -140,7 +148,6 @@ export const sections: Record<string, Section> = {
     fields: [name, { key: "domains", label: "Domains", type: "lines", required: true, hint: "One per line. example.com also means www.example.com and everything else below it." }],
   },
   protection: {
-    tab: "Policies",
     title: "Protection",
     area: "policy",
     fields: [
@@ -148,14 +155,13 @@ export const sections: Record<string, Section> = {
       { key: "block_scans", label: "Block port scans", type: "flag", hint: "Who tries 20 closed ports within a minute, in the zones chosen below. Senders can be forged, so list addresses that must always work under Never block." },
       { key: "block_logins", label: "Block failed logins", type: "flag", hint: "After 20 wrong logins to this firewall or the VPN portal within an hour. Networks of interfaces without a zone are never blocked." },
       { key: "block_hours", label: "Hours to block", type: "number", required: true },
-      { key: "never_block", label: "Never block", type: "many", options: addresses, hint: "These are not limited either. Include offices and monitoring that use your sites a lot." },
+      { key: "never_block", label: "Never block", type: "many", options: addresses, kind: "address", hint: "These are not limited either. Include offices and monitoring that use your sites a lot." },
       { key: "limited", label: "Zones", type: "many", options: zones, any: true, hint: "Where port scans and the limits below count, for each source address. Programs in inside zones can look like a scan, so the outside is often enough." },
       { key: "new_sessions_per_second", label: "New sessions per second", type: "number", hint: "Twice as many for a moment. Empty: no limit. Many people can share one address." },
       { key: "open_sessions", label: "Open sessions", type: "number", hint: "At the same time. Empty: no limit." },
     ],
   },
   detection: {
-    tab: "Policies",
     title: "Detection",
     area: "policy",
     fields: [
@@ -167,7 +173,6 @@ export const sections: Record<string, Section> = {
     ],
   },
   app_id: {
-    tab: "Policies",
     title: "App-ID",
     area: "policy",
     fields: [
@@ -175,31 +180,29 @@ export const sections: Record<string, Section> = {
     ],
   },
   interfaces: {
-    tab: "Network",
     title: "Interfaces",
     area: "network",
     fresh: { mode: "static", allow: ["ping"] },
     fields: [
-      { key: "name", label: "Adapter", type: "pick", options: () => session.adapters.map((a) => [a.name, `${a.name} (${a.mac})`]) },
-      { key: "zone", label: "Zone", type: "pick", options: () => [["", "None (management)"], ...zones()] },
-      { key: "mode", label: "Address from", type: "pick", options: () => [["static", "Fixed"], ["dhcp", "DHCP"]] },
-      { key: "address", label: "Address", type: "text", hint: "10.0.0.1/24. Only when fixed." },
-      { key: "second_address", label: "Address of the second firewall", type: "text", detail: true, hint: "Only with high availability, on interfaces without a zone. In zones, the active firewall has the address." },
-      { key: "mtu", label: "MTU", type: "number", detail: true },
-      { key: "limit_in", label: "Limit in (Mbit/s)", type: "number", detail: true, hint: "The most that comes in here. On the internet interface this is the download. Set it a little below the speed of the line: computers then get equal shares and calls stay clear. Empty: no limit." },
-      { key: "limit_out", label: "Limit out (Mbit/s)", type: "number", detail: true, hint: "The most that leaves here, such as the upload." },
-      { key: "allow", label: "Reachable here", type: "many", options: same("ping", "https", "ssh", "dns", "dhcp", "portal"), hint: "Services of the firewall itself. “portal” is the VPN portal, on port 4443." },
-      comment,
+      { key: "name", label: "Adapter", type: "pick", tab: "General", options: () => session.adapters.map((a) => [a.name, `${a.name} (${a.mac})`]) },
+      { key: "zone", label: "Zone", type: "pick", tab: "General", kind: "zone", options: () => [["", "None (management)"], ...zones()] },
+      { key: "mode", label: "Address from", type: "pick", tab: "Address", options: () => [["static", "Fixed"], ["dhcp", "DHCP"]] },
+      { key: "address", label: "Address", type: "text", tab: "Address", hint: "10.0.0.1/24. Only when fixed." },
+      { key: "second_address", label: "Address of the second firewall", type: "text", tab: "Address", detail: true, hint: "Only with high availability, on interfaces without a zone. In zones, the active firewall has the address." },
+      { key: "mtu", label: "MTU", type: "number", tab: "Address", detail: true },
+      { key: "limit_in", label: "Limit in (Mbit/s)", type: "number", tab: "Bandwidth", detail: true, hint: "The most that comes in here. On the internet interface this is the download. Set it a little below the speed of the line: computers then get equal shares and calls stay clear. Empty: no limit." },
+      { key: "limit_out", label: "Limit out (Mbit/s)", type: "number", tab: "Bandwidth", detail: true, hint: "The most that leaves here, such as the upload." },
+      { key: "allow", label: "Reachable here", type: "many", tab: "Access", options: same("ping", "https", "ssh", "dns", "dhcp", "portal"), hint: "Services of the firewall itself. “portal” is the VPN portal, on port 4443." },
+      { ...comment, tab: "General" },
     ],
   },
   tunnels: {
-    tab: "Network",
     title: "Tunnels",
     area: "network",
     fresh: { name: "wg0", port: 51820, allow: ["ping"] },
     fields: [
       { key: "name", label: "Name", type: "text", required: true, hint: "wg0, wg1 and so on." },
-      { key: "zone", label: "Zone", type: "pick", options: zones },
+      { key: "zone", label: "Zone", type: "pick", kind: "zone", options: zones },
       { key: "address", label: "Address", type: "text", required: true, hint: "10.8.0.1/24. A network of its own, with room for all peers." },
       { key: "port", label: "UDP port", type: "number", required: true },
       { key: "mtu", label: "MTU", type: "number", detail: true, hint: "Empty: 1420." },
@@ -208,7 +211,6 @@ export const sections: Record<string, Section> = {
     ],
   },
   peers: {
-    tab: "Network",
     title: "VPN peers",
     area: "network",
     id: true,
@@ -224,7 +226,6 @@ export const sections: Record<string, Section> = {
     ],
   },
   portal: {
-    tab: "Network",
     title: "VPN portal",
     area: "network",
     fields: [
@@ -236,29 +237,27 @@ export const sections: Record<string, Section> = {
     ],
   },
   sites: {
-    tab: "Sites",
     title: "Web sites",
     area: "network",
     id: true,
     fresh: { certificate: "acme", access: ["any"], hsts: false },
     fields: [
-      name,
-      disabled,
-      { key: "hosts", label: "Host names", type: "lines", required: true, hint: "One per line, such as www.example.com. Their DNS entries must lead to this firewall." },
-      { key: "path", label: "Path", type: "text", detail: true, hint: "Only what starts with it, such as /app. Empty: everything. The longest match wins." },
-      { key: "servers", label: "Servers", type: "lines", required: true, hint: "One per line, such as http://10.0.0.5:8080. Requests are spread over all of them." },
-      { key: "any_server_certificate", label: "Do not check servers", type: "flag", detail: true, hint: "For servers with https and a certificate of their own." },
-      { key: "health_path", label: "Health check", type: "text", detail: true, hint: "Path that is asked every 5 seconds, such as /health. Servers that do not answer well get no requests." },
-      { key: "certificate", label: "Certificate", type: "pick", options: () => [["acme", "Automatic (ACME)"], ...named("certificates")(), ["http", "None, without encryption"]] },
-      { key: "access", label: "Allowed clients", type: "many", options: addresses, any: true },
-      { key: "requests_per_second", label: "Requests per second", type: "number", detail: true, hint: "For each client address, twice as many for a moment. Empty: no limit." },
-      { key: "login_url", label: "Login check", type: "text", detail: true, hint: "Is asked about each request (forward auth). For authentik: http://10.0.0.9:9000/outpost.goauthentik.io/auth/traefik. Add another site with the path /outpost.goauthentik.io for its login pages." },
-      { key: "waf", label: "Look for attacks (WAF)", type: "flag", detail: true, hint: "Refuses requests that use known weaknesses. Reads requests up to 10 MB and refuses larger ones, so leave it off where people send large files." },
-      { key: "hsts", label: "Only encrypted (HSTS)", type: "flag", detail: true, hint: "Browsers then refuse this site without encryption for a year." },
+      { ...name, tab: "General" },
+      { ...disabled, tab: "General" },
+      { key: "hosts", label: "Host names", type: "lines", tab: "General", required: true, hint: "One per line, such as www.example.com. Their DNS entries must lead to this firewall." },
+      { key: "path", label: "Path", type: "text", tab: "General", detail: true, hint: "Only what starts with it, such as /app. Empty: everything. The longest match wins." },
+      { key: "servers", label: "Servers", type: "lines", tab: "Servers", required: true, hint: "One per line, such as http://10.0.0.5:8080. Requests are spread over all of them." },
+      { key: "any_server_certificate", label: "Do not check servers", type: "flag", tab: "Servers", detail: true, hint: "For servers with https and a certificate of their own." },
+      { key: "health_path", label: "Health check", type: "text", tab: "Servers", detail: true, hint: "Path that is asked every 5 seconds, such as /health. Servers that do not answer well get no requests." },
+      { key: "certificate", label: "Certificate", type: "pick", tab: "General", options: () => [["acme", "Automatic (ACME)"], ...named("certificates")(), ["http", "None, without encryption"]] },
+      { key: "access", label: "Allowed clients", type: "many", tab: "Access", options: addresses, any: true, kind: "address" },
+      { key: "requests_per_second", label: "Requests per second", type: "number", tab: "Access", detail: true, hint: "For each client address, twice as many for a moment. Empty: no limit." },
+      { key: "login_url", label: "Login check", type: "text", tab: "Access", detail: true, hint: "Is asked about each request (forward auth). For authentik: http://10.0.0.9:9000/outpost.goauthentik.io/auth/traefik. Add another site with the path /outpost.goauthentik.io for its login pages." },
+      { key: "waf", label: "Look for attacks (WAF)", type: "flag", tab: "Security", detail: true, hint: "Refuses requests that use known weaknesses. Reads requests up to 10 MB and refuses larger ones, so leave it off where people send large files." },
+      { key: "hsts", label: "Only encrypted (HSTS)", type: "flag", tab: "Security", detail: true, hint: "Browsers then refuse this site without encryption for a year." },
     ],
   },
   certificates: {
-    tab: "Sites",
     title: "Certificates",
     area: "network",
     id: true,
@@ -266,7 +265,6 @@ export const sections: Record<string, Section> = {
     fields: [name, { key: "chain", label: "Certificate", type: "block", required: true, detail: true, hint: "In PEM form, followed by the certificates of the authorities in between. Add the private key below the list." }],
   },
   proxy: {
-    tab: "Sites",
     title: "Settings",
     area: "network",
     fields: [
@@ -276,9 +274,8 @@ export const sections: Record<string, Section> = {
       { key: "acme_ca", label: "CA of the ACME server", type: "block", hint: "In PEM form, for an authority of your own." },
     ],
   },
-  zones: { tab: "Network", title: "Zones", area: "network", id: true, fresh: {}, fields: [name] },
+  zones: { title: "Zones", area: "network", id: true, fresh: {}, fields: [name] },
   routes: {
-    tab: "Network",
     title: "Static routes",
     area: "network",
     fresh: {},
@@ -289,7 +286,6 @@ export const sections: Record<string, Section> = {
     ],
   },
   ospf: {
-    tab: "Network",
     title: "OSPF",
     area: "network",
     fields: [
@@ -300,7 +296,6 @@ export const sections: Record<string, Section> = {
     ],
   },
   ospf_interfaces: {
-    tab: "Network",
     title: "OSPF interfaces",
     area: "network",
     fresh: { area: "0.0.0.0" },
@@ -313,7 +308,6 @@ export const sections: Record<string, Section> = {
     ],
   },
   dhcp: {
-    tab: "Network",
     title: "DHCP",
     area: "network",
     fresh: { lease_seconds: 3600, register_names: true },
@@ -329,7 +323,6 @@ export const sections: Record<string, Section> = {
     ],
   },
   dns: {
-    tab: "Network",
     title: "DNS",
     area: "network",
     fields: [
@@ -340,7 +333,6 @@ export const sections: Record<string, Section> = {
     ],
   },
   device: {
-    tab: "Device",
     title: "General",
     area: "device",
     fields: [
@@ -350,7 +342,6 @@ export const sections: Record<string, Section> = {
     ],
   },
   ha: {
-    tab: "Device",
     title: "High availability",
     area: "device",
     fields: [
@@ -365,7 +356,6 @@ export const sections: Record<string, Section> = {
     ],
   },
   roles: {
-    tab: "Device",
     title: "Roles",
     area: "device",
     id: true,
@@ -373,7 +363,6 @@ export const sections: Record<string, Section> = {
     fields: [name, { key: "edit", label: "May edit", type: "many", options: same("policy", "nat", "objects", "network", "device"), hint: "“device” includes these roles. Everyone can read everything." }],
   },
   ldap: {
-    tab: "Device",
     title: "LDAP",
     area: "device",
     superuser: true,
@@ -387,7 +376,6 @@ export const sections: Record<string, Section> = {
     ],
   },
   ldap_groups: {
-    tab: "Device",
     title: "LDAP groups",
     area: "device",
     superuser: true,
@@ -399,7 +387,6 @@ export const sections: Record<string, Section> = {
     ],
   },
   email: {
-    tab: "Device",
     title: "Email",
     area: "device",
     superuser: true,
@@ -413,7 +400,6 @@ export const sections: Record<string, Section> = {
     ],
   },
   syslog: {
-    tab: "Device",
     title: "Syslog",
     area: "device",
     superuser: true,
@@ -426,25 +412,25 @@ export const sections: Record<string, Section> = {
   },
 };
 
-export const tabs = ["Monitor", "Policies", "Objects", "Network", "Sites", "Device"];
 /** Pages that are not part of the candidate. */
-export const otherPages: Record<string, { tab: string; title: string; superuser?: boolean }> = {
-  traffic: { tab: "Monitor", title: "Traffic" },
-  requests: { tab: "Monitor", title: "Site requests" },
-  blocked: { tab: "Monitor", title: "Blocked" },
-  threats: { tab: "Monitor", title: "Threats" },
-  lists: { tab: "Monitor", title: "Address lists" },
-  leases: { tab: "Monitor", title: "DHCP leases" },
-  vpn: { tab: "Monitor", title: "VPN" },
-  devices: { tab: "Monitor", title: "VPN devices" },
-  routing: { tab: "Monitor", title: "OSPF" },
-  health: { tab: "Monitor", title: "System" },
-  capture: { tab: "Monitor", title: "Packet capture", superuser: true },
-  test: { tab: "Policies", title: "Policy test" },
-  versions: { tab: "Device", title: "Versions" },
-  releases: { tab: "Device", title: "Releases" },
-  admins: { tab: "Device", title: "Administrators", superuser: true },
-  audit: { tab: "Device", title: "Audit log", superuser: true },
+export const otherPages: Record<string, { title: string; superuser?: boolean }> = {
+  dashboard: { title: "Dashboard" },
+  traffic: { title: "Traffic" },
+  requests: { title: "Site requests" },
+  blocked: { title: "Blocked" },
+  threats: { title: "Threats" },
+  lists: { title: "Address lists" },
+  leases: { title: "DHCP leases" },
+  vpn: { title: "VPN" },
+  devices: { title: "VPN devices" },
+  routing: { title: "OSPF" },
+  health: { title: "System" },
+  capture: { title: "Packet capture", superuser: true },
+  test: { title: "Policy test" },
+  versions: { title: "Versions" },
+  releases: { title: "Releases" },
+  admins: { title: "Administrators", superuser: true },
+  audit: { title: "Audit log", superuser: true },
 };
 
 export const itemName = (x: Item): string => x.name ?? x.interface ?? x.group ?? x.destination ?? "";
@@ -468,6 +454,29 @@ export function cell(f: Field, x: Item): string {
     default:
       return Array.isArray(v) ? v.join(", ") : String(v);
   }
+}
+
+/** More about an object that a rule names, such as its address. */
+export function describe(kind: Kind, id: string): string {
+  const find = (key: string) => items(key).find((x) => x.id === id);
+  if (kind === "address") {
+    const a = find("addresses");
+    return a ? String(a.value) : (find("address_groups")?.members ?? []).map(nameOf).join(", ");
+  }
+  if (kind === "service") {
+    const s = find("services");
+    return s ? `${s.protocol}${s.ports ? " " + s.ports : ""}` : (find("service_groups")?.members ?? []).map(nameOf).join(", ");
+  }
+  if (kind === "category") return (find("url_categories")?.domains ?? []).join(", ");
+  return "";
+}
+/** The name of anything with an id in the candidate. */
+export function nameOf(id: string): string {
+  for (const list of Object.values(session.config)) {
+    const found = Array.isArray(list) && list.find((x) => x?.id === id);
+    if (found) return found.name ?? id;
+  }
+  return id;
 }
 
 /** Form values are text where the input is text. */

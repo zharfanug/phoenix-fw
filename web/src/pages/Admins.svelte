@@ -79,7 +79,7 @@
       {#each names as n (n)}<li>{n} <button aria-label="Remove codes of {n}" onclick={() => (removing = n)}>Remove</button></li>{/each}
     </ul>
   {:else}
-    <p class="dim">Nobody uses codes yet. Everyone can turn them on with “Login codes” at the top.</p>
+    <p class="dim">Nobody uses codes yet. Everyone can turn them on with “Login codes” in the menu under their name.</p>
   {/if}
 {:catch e}
   <p class="error" role="alert">{errorText(e)}</p>

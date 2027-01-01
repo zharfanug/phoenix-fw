@@ -6,7 +6,19 @@
   const uid = $props.id();
   /** Search text of long lists, by field. */
   const search = $state<Record<string, string>>({});
-  const LONG = 20;
+  const LONG = 8;
+  const tabs = $derived([...new Set(fields.map((f) => f.tab))].filter((t) => t !== undefined));
+  let chosen = $state<string>();
+  const tab = $derived(chosen ?? tabs[0]);
+
+  /** The browser cannot point at a missing value on a hidden tab. */
+  function invalid(e: Event) {
+    const field = e.target as HTMLInputElement;
+    const at = field.closest<HTMLElement>("[data-tab]")?.dataset.tab;
+    if (!at || at === tab || field.form?.querySelector(":invalid:not(fieldset)") !== field) return;
+    chosen = at;
+    setTimeout(() => field.reportValidity());
+  }
 
   /** What is chosen comes first, so nothing is hidden. */
   function choices(f: Extract<Field, { type: "many" }>) {
@@ -24,9 +36,15 @@
   }
 </script>
 
+{#if tabs.length > 1}
+  <div class="tabs" role="tablist">
+    {#each tabs as t (t)}<button type="button" role="tab" aria-selected={t === tab} onclick={() => (chosen = t)}>{t}</button>{/each}
+  </div>
+{/if}
+<div class="fields" oninvalidcapture={invalid}>
 {#each fields as f (f.key)}
   {const id = $derived(`${uid}-${f.key}`)}
-  <div class="field">
+  <div class="field" data-tab={f.tab} hidden={tabs.length > 1 && f.tab !== tab}>
     {#if f.type === "many"}
       <span id="{id}-label">{f.label}</span>
       <div>
@@ -42,7 +60,7 @@
     {:else}
       <label for={id}>{f.label}</label>
       {#if f.type === "flag"}
-        <input {id} type="checkbox" bind:checked={form[f.key]} />
+        <input {id} class="switch" type="checkbox" role="switch" bind:checked={form[f.key]} />
       {:else if f.type === "pick"}
         <select {id} bind:value={form[f.key]}>
           {#each f.options() as [value, label] (value)}<option {value}>{label}</option>{/each}
@@ -60,3 +78,4 @@
     {#if f.hint}<small>{f.hint}</small>{/if}
   </div>
 {/each}
+</div>

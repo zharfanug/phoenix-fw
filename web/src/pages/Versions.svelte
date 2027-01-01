@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { call, errorText, when } from "../lib/api";
+  import { call, errorText, save, when } from "../lib/api";
   import Dialog from "../lib/Dialog.svelte";
   import { session, type Config } from "../lib/state.svelte";
 
@@ -15,10 +15,7 @@
     error = "";
     try {
       const { data } = await call<{ config: Config }>("GET", `versions/${n}`);
-      const url = URL.createObjectURL(new Blob([JSON.stringify(data.config, null, 2)], { type: "application/json" }));
-      const a = Object.assign(document.createElement("a"), { href: url, download: `${data.config.hostname}-version-${n}.json` });
-      a.click();
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      save(`${data.config.hostname}-version-${n}.json`, "application/json", JSON.stringify(data.config, null, 2));
     } catch (e) {
       error = errorText(e);
     }
@@ -63,7 +60,7 @@
       <tbody>
         {#each data as v (v.number)}
           <tr>
-            <td>{v.number}{v.number === session.status.running ? " (running)" : ""}</td>
+            <td>{v.number} {#if v.number === session.status.running}<span class="tag">running</span>{/if}</td>
             <td>{when(v.time)}</td>
             <td>{v.author}</td>
             <td>{v.comment}</td>

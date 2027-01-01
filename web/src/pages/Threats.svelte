@@ -1,6 +1,7 @@
 <script lang="ts">
   import { call, errorText, when } from "../lib/api";
   import { sections } from "../lib/sections";
+  import Zone from "../lib/Zone.svelte";
   import { session } from "../lib/state.svelte";
 
   interface Entry {
@@ -104,7 +105,7 @@
         {#each list as e (e.id)}
           <tr>
             <td>{when(e.time)}</td>
-            <td>{e.zone}</td>
+            <td><Zone name={e.zone} /></td>
             <td class={e.serious ? "deny" : ""}>{e.name} <span class="dim">{e.category}</span></td>
             <td><button class="link" title="Show only this rule" onclick={() => only({ rule: String(e.rule) })}>{e.rule}</button></td>
             <td><button class="link" title="Show only this address" onclick={() => only({ address: e.source })}>{e.source}</button>:{e.source_port}</td>

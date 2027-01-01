@@ -254,3 +254,6 @@ new password for the web interface and turns the login codes of `admin` off.
 
 ## License
 [GNU AGPL-3.0](LICENSE)
+
+The icons of the web interface are from [Lucide](https://lucide.dev), under the
+[ISC license](web/public/icons-license.txt).

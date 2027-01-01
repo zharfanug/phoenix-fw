@@ -1,6 +1,14 @@
 <script lang="ts">
-  import { call, errorText } from "./lib/api";
-  import { otherPages, sections, tabs } from "./lib/sections";
+  import GitCommit from "@lucide/svelte/icons/git-commit-vertical";
+  import KeyRound from "@lucide/svelte/icons/key-round";
+  import LogOut from "@lucide/svelte/icons/log-out";
+  import Smartphone from "@lucide/svelte/icons/smartphone";
+  import TriangleAlert from "@lucide/svelte/icons/triangle-alert";
+  import User from "@lucide/svelte/icons/user";
+  import { call, counted, errorText } from "./lib/api";
+  import Mark from "./lib/Mark.svelte";
+  import { menu, tabOf } from "./lib/menu";
+  import { otherPages, sections } from "./lib/sections";
   import { session } from "./lib/state.svelte";
   import Admins from "./pages/Admins.svelte";
   import Codes from "./pages/Codes.svelte";
@@ -10,6 +18,7 @@
   import Blocked from "./pages/Blocked.svelte";
   import Capture from "./pages/Capture.svelte";
   import Commit from "./pages/Commit.svelte";
+  import Dashboard from "./pages/Dashboard.svelte";
   import Form from "./pages/Form.svelte";
   import Lists from "./pages/Lists.svelte";
   import Threats from "./pages/Threats.svelte";
@@ -31,16 +40,17 @@
   import Versions from "./pages/Versions.svelte";
 
   const all = { ...sections, ...otherPages };
-  const fromUrl = () => (location.hash.slice(1) in all ? location.hash.slice(1) : "policy");
+  const fromUrl = () => (location.hash.slice(1) in all ? location.hash.slice(1) : "dashboard");
   let wanted = $state(fromUrl());
-  const page = $derived(otherPages[wanted]?.superuser && !session.me?.rights.superuser ? "policy" : wanted);
+  const page = $derived(otherPages[wanted]?.superuser && !session.me?.rights.superuser ? "dashboard" : wanted);
   let committing = $state(false);
   let changing = $state<"password" | "codes" | null>(null);
   let error = $state("");
   let left = $state(0);
 
-  const tab = $derived(all[page]!.tab);
-  const pagesOf = (t: string) => Object.entries(all).filter(([k, p]) => p.tab === t && (!otherPages[k]?.superuser || session.me?.rights.superuser));
+  const tab = $derived(tabOf(page));
+  const allowed = (key: string) => !otherPages[key]?.superuser || session.me?.rights.superuser;
+  const groups = (t: string) => menu[t]!.map((g) => ({ ...g, pages: g.pages.filter(([key]) => allowed(key)) })).filter((g) => g.pages.length);
 
   const ready = session.start().catch(() => (session.me = null));
 
@@ -75,6 +85,7 @@
   {:else if session.me.codes_required}
     <Codes onclose={() => attempt(() => (session.me?.mfa ? session.start() : session.logout()))} />
   {:else}
+    <div class="app">
     {#if session.status.undo_at !== null}
       <div class="banner" role="status">
         {left > 0 ? `Version ${session.status.running} will be undone in ${left} s.` : "Returning to the previous version…"}
@@ -84,30 +95,45 @@
     {#if session.status.ha?.changes_belong_to}
       <div class="banner" role="status">This firewall is on standby. Make changes on {session.status.ha.changes_belong_to}.</div>
     {/if}
-    <header>
-      <strong>Phoenix FW</strong>
-      <span class="dim">{session.status.ha?.hostname ?? session.config.hostname}</span>
-      {#if session.status.ha}<a href="#ha">{session.status.ha.active ? "Active" : "Standby"}</a>{/if}
+    <div class="topbar">
+      <a class="brand" href="#dashboard"><Mark /><span>Phoenix FW</span></a>
       <nav aria-label="Main">
-        {#each tabs as t (t)}<a href="#{pagesOf(t)[0]![0]}" aria-current={t === tab}>{t}</a>{/each}
+        {#each Object.keys(menu) as t (t)}<a href="#{groups(t)[0]!.pages[0]![0]}" aria-current={t === tab}>{t}</a>{/each}
       </nav>
-      <span class="space"></span>
-      {#if session.status.alerts}<a class="alerts" href="#health">{session.status.alerts} {session.status.alerts === 1 ? "alert" : "alerts"}</a>{/if}
-      {#if session.me.rights.edit.length}
-        <button class="primary" disabled={session.status.undo_at !== null || !!session.status.ha?.changes_belong_to} onclick={() => (committing = true)}>Commit</button>
+      <div class="right">
+        {#if session.status.alerts}<a class="alerts" href="#health"><TriangleAlert />{counted(session.status.alerts, "alert")}</a>{/if}
+        {#if session.me.rights.edit.length}
+          <button
+            class={{ pending: session.changes }}
+            disabled={session.status.undo_at !== null || !!session.status.ha?.changes_belong_to}
+            title={session.changes ? `${counted(session.changes, "change")} not committed` : "Nothing to commit"}
+            onclick={() => (committing = true)}><GitCommit />Commit{#if session.changes}<span class="count">{session.changes}</span>{/if}</button>
+        {/if}
+        <button popovertarget="account"><User />{session.me.name}</button>
+        <div id="account" class="menu" popover>
+          <p class="dim">Role: {session.me.role}</p>
+          {#if !session.me.name.startsWith("ldap:")}<button popovertarget="account" onclick={() => (changing = "password")}><KeyRound />Change password</button>{/if}
+          <button popovertarget="account" onclick={() => (changing = "codes")}><Smartphone />Login codes</button>
+          <button onclick={() => attempt(() => session.logout())}><LogOut />Log out</button>
+        </div>
+      </div>
+    </div>
+    <div class="body">
+      {#if tab !== "Dashboard"}
+        <nav class="side" aria-label={tab}>
+          {#each groups(tab) as g (g.title)}
+            <h2>{g.title}</h2>
+            {#each g.pages as [key, Icon] (key)}
+              <a href="#{key}" aria-current={key === page}><Icon />{all[key]!.title}{#if sections[key]?.fresh}<small>{session.config[key]?.length || ""}</small>{/if}</a>
+            {/each}
+          {/each}
+        </nav>
       {/if}
-      <span class="dim">{session.me.name}</span>
-      {#if !session.me.name.startsWith("ldap:")}<button onclick={() => (changing = "password")}>Password</button>{/if}
-      <button onclick={() => (changing = "codes")}>Login codes</button>
-      <button onclick={() => attempt(() => session.logout())}>Log out</button>
-    </header>
-    <nav class="sub" aria-label={tab}>
-      {#each pagesOf(tab) as [key, p] (key)}<a href="#{key}" aria-current={key === page}>{p.title}</a>{/each}
-    </nav>
     <main>
       {#if error}<p class="error" role="alert">{error}</p>{/if}
       {#key page}
-        {#if page === "traffic"}<Traffic />
+        {#if page === "dashboard"}<Dashboard />
+        {:else if page === "traffic"}<Traffic />
         {:else if page === "requests"}<Requests />
         {:else if page === "blocked"}<Blocked />
         {:else if page === "threats"}<Threats />
@@ -132,6 +158,16 @@
         {:else}<List {page} />{/if}
       {/key}
     </main>
+    </div>
+    <div class="foot">
+      <span><span class={["dot", { off: session.status.ha && !session.status.ha.active }]}></span><b>{session.status.ha?.hostname ?? session.config.hostname}</b></span>
+      {#if session.status.ha}<a href="#ha">{session.status.ha.active ? "Active" : "Standby"}</a>{/if}
+      <span>Configuration <b>{session.status.running}</b></span>
+      <span>Release <b>{session.status.release}</b></span>
+      <span class="space"></span>
+      <span>Logged in as <b>{session.me.name}</b></span>
+    </div>
+    </div>
     {#if changing === "password"}<Password onclose={() => (changing = null)} />{/if}
     {#if changing === "codes"}<Codes onclose={() => (changing = null)} />{/if}
     {#if committing}<Commit onclose={() => (committing = false)} />{/if}

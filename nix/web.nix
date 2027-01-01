@@ -4,7 +4,7 @@ buildNpmPackage {
   version = "0.1.0";
   src = lib.fileset.toSource {
     root = ../web;
-    fileset = lib.fileset.unions [ ../web/src ../web/index.html ../web/portal.html ../web/package.json ../web/package-lock.json ../web/tsconfig.json ../web/vite.config.ts ];
+    fileset = lib.fileset.unions [ ../web/src ../web/public ../web/index.html ../web/portal.html ../web/package.json ../web/package-lock.json ../web/tsconfig.json ../web/vite.config.ts ];
   };
   npmDeps = importNpmLock { npmRoot = ../web; };
   npmConfigHook = importNpmLock.npmConfigHook;

@@ -16,6 +16,8 @@ export interface Status {
   running: number;
   undo_at: number | null;
   now: number;
+  /** Version of the software. */
+  release: string;
   /** Number of active alerts. */
   alerts: number;
   /** One of two firewalls. Changes go to the one named here, if any. */
@@ -38,8 +40,10 @@ export interface Catalog {
 class Session {
   me = $state<Me | null>(null);
   config = $state.raw<Config>({});
-  status = $state<Status>({ running: 0, undo_at: null, now: 0, alerts: 0, ha: null });
+  status = $state<Status>({ running: 0, undo_at: null, now: 0, release: "", alerts: 0, ha: null });
   adapters = $state<Adapter[]>([]);
+  /** How many changes wait for a commit. */
+  changes = $state(0);
   catalog = $state.raw<Catalog>({ apps: [], categories: [] });
   /** Difference between the firewall's clock and ours, in seconds. */
   skew = 0;
@@ -66,6 +70,11 @@ class Session {
     this.status = status.data;
     this.skew = status.data.now - Date.now() / 1000;
     this.adapters = adapters.data;
+    await this.count();
+  }
+
+  async count() {
+    this.changes = (await call<unknown[]>("GET", "candidate/diff").catch(() => ({ data: [] }))).data.length;
   }
 
   async refreshStatus() {
@@ -79,6 +88,7 @@ class Session {
     try {
       this.#tag = (await call("PUT", "candidate", next, this.#tag)).etag;
       this.config = next;
+      this.count();
     } catch (e) {
       if (e instanceof ApiError && e.status === 412) await this.reload();
       throw e;

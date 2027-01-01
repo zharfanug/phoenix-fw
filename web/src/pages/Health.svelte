@@ -1,28 +1,12 @@
 <script lang="ts">
-  import { call, errorText, when } from "../lib/api";
+  import { call, duration, errorText, size, when, type Health } from "../lib/api";
 
-  type Usage = { used: number; total: number };
-  type Traffic = Record<"received_bytes" | "sent_bytes" | "received_dropped" | "sent_dropped" | "received_errors" | "sent_errors", number>;
-  interface Health {
-    alerts: { since: number; text: string }[];
-    syslog: { server: string; connected: boolean; error: string | null; dropped: number }[];
-    reading: { uptime: number; processors: number; load: number; memory: Usage; disk: Usage; sessions: Usage; interfaces: Record<string, Traffic> };
-  }
   const get = () => call<Health>("GET", "health");
   let current = $state.raw(get());
 
-  function size(n: number) {
-    const units = ["B", "KiB", "MiB", "GiB", "TiB"];
-    let i = 0;
-    for (; n >= 1024 && i < units.length - 1; i++) n /= 1024;
-    return `${i ? n.toFixed(1) : n} ${units[i]}`;
-  }
+  type Usage = { used: number; total: number };
   const of = (u: Usage, text: (n: number) => string) => `${text(u.used)} of ${text(u.total)} (${u.total ? Math.round((u.used / u.total) * 100) : 0} %)`;
   const count = (n: number) => n.toLocaleString();
-  function duration(s: number) {
-    const [d, h, m] = [Math.floor(s / 86400), Math.floor(s / 3600) % 24, Math.floor(s / 60) % 60];
-    return d ? `${d} d ${h} h` : h ? `${h} h ${m} min` : `${m} min`;
-  }
 </script>
 
 <div class="bar">
