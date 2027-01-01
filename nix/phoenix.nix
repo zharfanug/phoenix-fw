@@ -337,12 +337,15 @@ in
         };
       };
 
-      phoenix-chrony = service {
+      phoenix-chrony = lib.recursiveUpdate (service {
         description = "Time synchronisation";
         command = "${pkgs.chrony}/bin/chronyd -d -U -f /run/phoenix/chrony.conf";
         user = "chrony";
         capabilities = [ "CAP_SYS_TIME" ];
         writable = [ "/var/lib/chrony" ];
+      }) {
+        # For its process id. It refuses a directory that others can read.
+        serviceConfig = { RuntimeDirectory = "chrony"; RuntimeDirectoryMode = "0750"; };
       };
     };
 

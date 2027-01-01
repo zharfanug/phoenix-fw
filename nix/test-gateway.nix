@@ -40,6 +40,10 @@
           locations."/lists/".root = "/srv";
         };
       };
+      services.chrony = {
+        enable = true;
+        extraConfig = "local stratum 3\nallow 198.51.100.0/24";
+      };
       services.postfix = {
         enable = true;
         settings.main = {
@@ -103,6 +107,18 @@
         assert client.succeed(fetch(80)) == "198.51.100.1"
         client.fail(fetch(81))
         client.fail("curl -sk --max-time 3 https://10.1.0.1/")
+
+    with subtest("time"):
+        def use_time(c):
+            c["ntp"] = ["www.example.com"]
+        def ahead():
+            return float(firewall.succeed("date +%s.%N")) - float(server.succeed("date +%s.%N"))
+        firewall.succeed("date -s '-5 minutes'")
+        assert ahead() < -250
+        commit(use_time)
+        firewall.wait_until_succeeds("timedatectl show -p NTPSynchronized | grep yes", timeout=60)
+        assert abs(ahead()) < 5, ahead()
+        firewall.succeed("systemctl is-active phoenix-chrony")
 
     with subtest("traffic log"):
         def logged(query):
