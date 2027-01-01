@@ -16,10 +16,11 @@ interface Base {
   /** What the values are, for colours, icons and explanations. */
   kind?: Kind;
 }
-export type Kind = "zone" | "address" | "service" | "app" | "category";
+export const colors = ["gray", "red", "orange", "yellow", "lime", "green", "teal", "cyan", "blue", "purple", "pink", "brown"];
+export type Kind = "tag" | "zone" | "address" | "service" | "app" | "category";
 export type Field = Base &
   (
-    | { type: "text" | "number" | "password" | "flag" | "lines" | "block" }
+    | { type: "text" | "number" | "password" | "flag" | "lines" | "block" | "color" }
     | { type: "pick"; options: () => Option[] }
     | { type: "many"; options: () => Option[]; any?: boolean }
     /** Small objects, one per line, columns separated by spaces. */
@@ -49,10 +50,18 @@ const zones = named("zones");
 const addresses = named("addresses", "address_groups");
 const services = named("services", "service_groups");
 
+/** Addresses can have tags that are only text, from before tags had colours. */
+const anyTags = () => {
+  const known = named("tags")();
+  const text = new Set(items("addresses").flatMap((a): string[] => a.tags ?? []).filter((t) => !known.some(([id]) => id === t)));
+  return [...known, ...[...text].map((t): Option => [t, t])];
+};
+
 const name: Field = { key: "name", label: "Name", type: "text", required: true };
 /** Built in, like superuser and readonly. */
 export const vpnRole: Option = ["vpn", "vpn (only the VPN portal)"];
 const disabled: Field = { key: "disabled", label: "Disabled", type: "flag", detail: true };
+const tags: Field = { key: "tags", label: "Tags", type: "many", options: named("tags"), kind: "tag", hint: "The first one gives the row its colour. Make tags under Objects > Tags." };
 const comment: Field = { key: "comment", label: "Comment", type: "text", detail: true };
 const match: Field[] = [
   { key: "from", label: "From zone", type: "many", options: zones, any: true, tab: "Source", group: "Source", short: "Zone", kind: "zone" },
@@ -94,6 +103,7 @@ export const sections: Record<string, Section> = {
     fresh: { ...matchAll, apps: ["any"], categories: ["any"], action: "allow", log: true },
     fields: [
       { ...name, tab: "General" },
+      { ...tags, tab: "General" },
       { ...comment, tab: "General" },
       { ...disabled, tab: "General" },
       ...match,
@@ -111,6 +121,7 @@ export const sections: Record<string, Section> = {
     fresh: matchAll,
     fields: [
       { ...name, tab: "General" },
+      { ...tags, tab: "General" },
       { ...disabled, tab: "General" },
       ...match.map((f) => ({ ...f, tab: "Original packet" })),
       { ...service, tab: "Original packet" },
@@ -128,7 +139,7 @@ export const sections: Record<string, Section> = {
       name,
       { key: "type", label: "Type", type: "pick", options: () => [["network", "Host or network"], ["range", "Range"], ["mac", "DHCP client (MAC)"], ["list", "List from the web"]] },
       { key: "value", label: "Value", type: "text", required: true, hint: "10.0.0.5, 10.0.0.0/24, 10.0.0.5-10.0.0.9, 00:50:56:01:02:03 or https://example.com/list.txt with one address or network per line" },
-      { key: "tags", label: "Tags", type: "lines", hint: "One per line." },
+      { ...tags, options: anyTags, hint: "Make tags under Objects > Tags." },
     ],
   },
   address_groups: { title: "Address groups", area: "objects", id: true, fresh: { members: [] }, fields: [name, { key: "members", label: "Members", type: "many", options: addresses, kind: "address" }] },
@@ -274,7 +285,8 @@ export const sections: Record<string, Section> = {
       { key: "acme_ca", label: "CA of the ACME server", type: "block", hint: "In PEM form, for an authority of your own." },
     ],
   },
-  zones: { title: "Zones", area: "network", id: true, fresh: {}, fields: [name] },
+  zones: { title: "Zones", area: "network", id: true, fresh: {}, fields: [name, { key: "tag", label: "Tag", type: "pick", kind: "tag", options: () => [["", "None (a colour by itself)"], ...named("tags")()], hint: "Gives the zone its colour everywhere. Make tags under Objects > Tags." }] },
+  tags: { title: "Tags", area: "objects", id: true, fresh: { color: "blue" }, fields: [name, { key: "color", label: "Colour", type: "color" }] },
   routes: {
     title: "Static routes",
     area: "network",
@@ -467,6 +479,7 @@ export function describe(kind: Kind, id: string): string {
     const s = find("services");
     return s ? `${s.protocol}${s.ports ? " " + s.ports : ""}` : (find("service_groups")?.members ?? []).map(nameOf).join(", ");
   }
+  if (kind === "zone") return "";
   if (kind === "category") return (find("url_categories")?.domains ?? []).join(", ");
   return "";
 }
@@ -500,7 +513,7 @@ export function fromForm(fields: Field[], form: Item): Item {
   const lines = (s: string) => s.split("\n").map((l) => l.trim()).filter(Boolean);
   for (const f of fields) {
     const v = form[f.key];
-    if (f.type === "flag" || f.type === "many") out[f.key] = v;
+    if (f.type === "flag" || f.type === "many" || f.type === "color") out[f.key] = v;
     else if (f.type === "lines") out[f.key] = lines(v);
     else if (f.type === "rows")
       out[f.key] = lines(v).map((l) => {

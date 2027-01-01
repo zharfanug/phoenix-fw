@@ -5,7 +5,7 @@ A next-generation firewall appliance for virtual machines, on NixOS.
 Status: early development, not ready for production.
 
 ## What works
-- Zones, address and service objects, security rules, NAT, static routes
+- Zones, address and service objects, security rules, NAT, static routes, tags with colours
 - DHCP and DNS servers, time synchronisation
 - Rules that follow a DHCP client by its MAC, DNS names for DHCP clients
 - Address lists from the web, such as lists of attackers or the networks of a country

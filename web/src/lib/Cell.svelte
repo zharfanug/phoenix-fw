@@ -13,6 +13,7 @@
   import Tag from "@lucide/svelte/icons/tag";
   import { cell, describe, type Field, type Kind } from "./sections";
   import { session, type Item } from "./state.svelte";
+  import TagMark from "./TagMark.svelte";
   import Zone from "./Zone.svelte";
 
   let { field, item }: { field: Field; item: Item } = $props();
@@ -44,6 +45,7 @@
     <div class={["values", { row: !field.kind }]}>
       {#each value.slice(0, SHOWN) as id (id)}
         {#if field.kind === "zone"}<Zone {id} />
+        {:else if field.kind === "tag"}<TagMark {id} />
         {:else if field.kind}
           {const Icon = $derived(icon(field.kind, id))}
           <span class="object" title={describe(field.kind, id)}><Icon />{(names?.get(id) ?? id).replace(/ \(.*\)$|, protocol$/, "")}</span>
@@ -52,10 +54,12 @@
       {#if value.length > SHOWN}<span class="dim" title={value.slice(SHOWN).map((v: string) => names?.get(v) ?? v).join(", ")}>and {value.length - SHOWN} more</span>{/if}
     </div>
   {/if}
+{:else if field.kind === "tag"}
+  {#if value}<TagMark id={value} />{/if}
+{:else if field.type === "color"}
+  <span class="zone c-{value}">{value}</span>
 {:else if field.kind === "zone"}
   {#if value}<Zone id={value} />{:else}<span class="dim">management</span>{/if}
-{:else if field.key === "tags"}
-  <div class="values row">{#each value ?? [] as t}<span class="tag">{t}</span>{/each}</div>
 {:else if field.type === "lines"}
   {#each (value ?? []).slice(0, SHOWN) as line}<div>{line}</div>{/each}
   {#if value?.length > SHOWN}<span class="dim">and {value.length - SHOWN} more</span>{/if}

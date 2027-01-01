@@ -12,6 +12,12 @@ impl Config {
     pub fn problems(&self) -> Vec<String> {
         let mut p = Vec::new();
         let zones = unique("zone", self.zones.iter().map(|z| (&z.id, &z.name)), &mut p);
+        let tags = unique("tag", self.tags.iter().map(|t| (&t.id, &t.name)), &mut p);
+        let used = self.zones.iter().map(|z| ("zone", &z.name, z.tag.as_slice()));
+        let used = used.chain(self.policy.iter().map(|r| ("rule", &r.name, &r.tags[..])));
+        for (kind, name, ids) in used.chain(self.nat.iter().map(|r| ("NAT rule", &r.name, &r.tags[..]))) {
+            p.extend(ids.iter().filter(|t| !tags.contains(t)).map(|t| format!("{kind} \"{name}\": unknown tag {t}")));
+        }
         // Groups share ids with what they contain, so rules can use either.
         let addresses = unique(
             "address",
@@ -596,7 +602,8 @@ mod tests {
     fn base() -> Value {
         json!({
             "hostname": "fw1",
-            "zones": [{"id": "lan", "name": "LAN"}, {"id": "wan", "name": "WAN"}],
+            "tags": [{"id": "red", "name": "Inside", "color": "red"}],
+            "zones": [{"id": "lan", "name": "LAN", "tag": "red"}, {"id": "wan", "name": "WAN"}],
             "interfaces": [
                 {"name": "eth0", "zone": "wan", "mode": "static", "address": "198.51.100.1/24"},
                 {"name": "eth1", "zone": "lan", "mode": "static", "address": "10.1.0.1/24", "allow": ["ping", "dns"], "second_address": null},
@@ -608,7 +615,7 @@ mod tests {
                           {"id": "vm", "name": "VM", "type": "mac", "value": "00:50:56:00:00:01"}],
             "address_groups": [{"id": "grp", "name": "Group", "members": ["web"]}],
             "services": [{"id": "http", "name": "HTTP", "protocol": "tcp", "ports": "80"}],
-            "policy": [{"id": "r1", "name": "Out", "from": ["lan"], "to": ["wan"], "source": ["any"], "destination": ["any"], "services": ["any"], "apps": ["any"], "categories": ["any"], "action": "allow"}],
+            "policy": [{"id": "r1", "name": "Out", "tags": ["red"], "from": ["lan"], "to": ["wan"], "source": ["any"], "destination": ["any"], "services": ["any"], "apps": ["any"], "categories": ["any"], "action": "allow"}],
             "url_categories": [],
             "nat": [{"id": "n1", "name": "Out", "from": ["lan"], "to": ["wan"], "source": ["any"], "destination": ["any"], "services": ["any"], "snat": "interface"}],
             "dhcp": [{"interface": "eth1", "ranges": ["10.1.0.100-10.1.0.200"]}],
@@ -632,6 +639,9 @@ mod tests {
             ("/hostname", json!("a b"), "host name"),
             ("/zones/1/id", json!("lan"), "used twice"),
             ("/zones/1/name", json!("lan"), "name is used twice"),
+            ("/zones/0/tag", json!("nope"), "zone \"LAN\": unknown tag nope"),
+            ("/policy/0/tags", json!(["red", "nope"]), "unknown tag nope"),
+            ("/tags/0/color", json!("#ff0000"), "unknown variant"),
             ("/interfaces/0/zone", json!("nope"), "unknown zone"),
             ("/interfaces/0/name", json!("eth1"), "listed twice"),
             ("/interfaces/1/address", json!("198.51.100.9/25"), "overlaps"),

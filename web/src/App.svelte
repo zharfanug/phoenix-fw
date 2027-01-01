@@ -1,7 +1,9 @@
 <script lang="ts">
+  import { MediaQuery } from "svelte/reactivity";
   import GitCommit from "@lucide/svelte/icons/git-commit-vertical";
   import KeyRound from "@lucide/svelte/icons/key-round";
   import LogOut from "@lucide/svelte/icons/log-out";
+  import Menu from "@lucide/svelte/icons/menu";
   import Smartphone from "@lucide/svelte/icons/smartphone";
   import TriangleAlert from "@lucide/svelte/icons/triangle-alert";
   import User from "@lucide/svelte/icons/user";
@@ -9,6 +11,7 @@
   import Mark from "./lib/Mark.svelte";
   import { menu, tabOf } from "./lib/menu";
   import { otherPages, sections } from "./lib/sections";
+  import { stack } from "./lib/stack";
   import { session } from "./lib/state.svelte";
   import Admins from "./pages/Admins.svelte";
   import Codes from "./pages/Codes.svelte";
@@ -43,6 +46,13 @@
   const fromUrl = () => (location.hash.slice(1) in all ? location.hash.slice(1) : "dashboard");
   let wanted = $state(fromUrl());
   const page = $derived(otherPages[wanted]?.superuser && !session.me?.rights.superuser ? "dashboard" : wanted);
+  /** The side menu shows only its icons: by choice, or on a small window. */
+  let short = $state(localStorage.getItem("side") === "short");
+  const small = new MediaQuery("max-width: 1100px");
+  function toggleSide() {
+    short = !short;
+    localStorage.setItem("side", short ? "short" : "full");
+  }
   let committing = $state(false);
   let changing = $state<"password" | "codes" | null>(null);
   let error = $state("");
@@ -77,7 +87,7 @@
   const keep = () => attempt(() => call("POST", "commit/confirm", {}).then(() => session.reload()));
 </script>
 
-<svelte:window onhashchange={() => (wanted = fromUrl())} />
+<svelte:window onhashchange={() => { wanted = fromUrl(); document.getElementById("drawer")?.hidePopover(); }} />
 
 {#await ready then}
   {#if !session.me}
@@ -96,8 +106,10 @@
       <div class="banner" role="status">This firewall is on standby. Make changes on {session.status.ha.changes_belong_to}.</div>
     {/if}
     <div class="topbar">
+      <button class="open-menu" popovertarget="drawer" aria-label="Menu"><Menu /></button>
+      <button class="shrink" disabled={tab === "Dashboard"} aria-pressed={short} aria-label="Only icons in the side menu" title={short ? "Show the names in the side menu" : "Only icons in the side menu"} onclick={toggleSide}><Menu /></button>
       <a class="brand" href="#dashboard"><Mark /><span>Phoenix FW</span></a>
-      <nav aria-label="Main">
+      <nav class="main-tabs" aria-label="Main">
         {#each Object.keys(menu) as t (t)}<a href="#{groups(t)[0]!.pages[0]![0]}" aria-current={t === tab}>{t}</a>{/each}
       </nav>
       <div class="right">
@@ -118,18 +130,29 @@
         </div>
       </div>
     </div>
+    <nav id="drawer" popover aria-label="Menu">
+      {#each Object.keys(menu) as t (t)}
+        {#if t === "Dashboard"}<a href="#dashboard" aria-current={page === "dashboard"}>Dashboard</a>
+        {:else}
+          <details name="menu" open={t === tab}>
+            <summary>{t}</summary>
+            {#each groups(t).flatMap((g) => g.pages) as [key, Icon] (key)}<a href="#{key}" aria-current={key === page}><Icon />{all[key]!.title}</a>{/each}
+          </details>
+        {/if}
+      {/each}
+    </nav>
     <div class="body">
       {#if tab !== "Dashboard"}
-        <nav class="side" aria-label={tab}>
+        <nav class={["side", { short: short || small.current }]} aria-label={tab}>
           {#each groups(tab) as g (g.title)}
             <h2>{g.title}</h2>
             {#each g.pages as [key, Icon] (key)}
-              <a href="#{key}" aria-current={key === page}><Icon />{all[key]!.title}{#if sections[key]?.fresh}<small>{session.config[key]?.length || ""}</small>{/if}</a>
+              <a href="#{key}" aria-current={key === page} title={all[key]!.title}><Icon /><span>{all[key]!.title}</span>{#if sections[key]?.fresh}<small>{session.config[key]?.length || ""}</small>{/if}</a>
             {/each}
           {/each}
         </nav>
       {/if}
-    <main>
+    <main {@attach stack}>
       {#if error}<p class="error" role="alert">{error}</p>{/if}
       {#key page}
         {#if page === "dashboard"}<Dashboard />

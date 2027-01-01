@@ -64,7 +64,8 @@ export const menu: Record<string, Group[]> = {
   Objects: [
     { title: "Addresses", pages: [["addresses", Monitor], ["address_groups", Folder]] },
     { title: "Services", pages: [["services", Plug], ["service_groups", Boxes]] },
-    { title: "Web", pages: [["url_categories", Tags]] },
+    { title: "Order", pages: [["tags", Tags]] },
+    { title: "Web", pages: [["url_categories", Globe]] },
   ],
   Network: [
     { title: "Interfaces", pages: [["interfaces", EthernetPort], ["zones", MapIcon]] },

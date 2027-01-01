@@ -35,6 +35,8 @@ pub struct Config {
     #[serde(default)]
     pub ha: Ha,
     #[serde(default)]
+    pub tags: Vec<Tag>,
+    #[serde(default)]
     pub zones: Vec<Zone>,
     #[serde(default)]
     pub interfaces: Vec<Interface>,
@@ -95,6 +97,7 @@ impl Config {
             syslog: Syslog::default(),
             email: Mail::default(),
             ha: Ha::default(),
+            tags: vec![],
             zones: vec![],
             interfaces: vec![],
             tunnels: vec![],
@@ -272,6 +275,37 @@ pub enum SyslogTransport {
 pub struct Zone {
     pub id: Id,
     pub name: Name,
+    /// Gives the zone its colour.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag: Option<Id>,
+}
+
+/// Helps people to tell things apart. It changes nothing in the traffic.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Tag {
+    pub id: Id,
+    pub name: Name,
+    #[serde(default)]
+    pub color: Color,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Color {
+    #[default]
+    Gray,
+    Red,
+    Orange,
+    Yellow,
+    Lime,
+    Green,
+    Teal,
+    Cyan,
+    Blue,
+    Purple,
+    Pink,
+    Brown,
 }
 
 /// One virtual NIC. Without a zone it is for management: nothing is forwarded.
@@ -579,6 +613,7 @@ pub struct Address {
     pub id: Id,
     pub name: Name,
     pub value: AddressValue,
+    /// Ids of tags, or free text.
     pub tags: Vec<String>,
 }
 
@@ -738,6 +773,8 @@ pub enum Action {
 pub struct Rule {
     pub id: Id,
     pub name: Name,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<Id>,
     #[serde(default)]
     pub disabled: bool,
     pub from: Match,
@@ -788,6 +825,8 @@ pub struct AppId {
 pub struct NatRule {
     pub id: Id,
     pub name: Name,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<Id>,
     #[serde(default)]
     pub disabled: bool,
     pub from: Match,

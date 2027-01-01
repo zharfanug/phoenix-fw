@@ -5,6 +5,7 @@
   import { session, type Me } from "./lib/state.svelte";
   import { newKeys, settings, type Server } from "./lib/wireguard";
   import Codes from "./pages/Codes.svelte";
+  import { stack } from "./lib/stack";
   import Login from "./pages/Login.svelte";
   import Password from "./pages/Password.svelte";
 
@@ -75,7 +76,7 @@
       <button onclick={() => (changing = "codes")}>Login codes</button>
       <button onclick={() => attempt(logout)}>Log out</button>
     </header>
-    <main class="narrow">
+    <main class="narrow" {@attach stack}>
       {#if error}<p class="error" role="alert">{error}</p>{/if}
       {#if created}
         {const { name, text } = $derived(created)}

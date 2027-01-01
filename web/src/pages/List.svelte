@@ -21,7 +21,7 @@
   let { page }: { page: string } = $props();
   const section = $derived(sections[page]!);
   const items: Item[] = $derived(session.config[page] ?? []);
-  const columns = $derived(section.fields.filter((f) => !f.detail));
+  const columns = $derived(section.fields.filter((f) => !f.detail).filter((f) => f.key !== "tags" || items.some((i) => i.tags?.length)));
   /** Neighbours with the same heading. */
   const groups = $derived(columns.reduce<{ title?: string; span: number }[]>((all, f) => {
     const last = all.at(-1);
@@ -61,6 +61,8 @@
     else if (e.ctrlKey || e.metaKey) toggle(i);
     else chosen = one === i ? [] : [i];
   }
+  /** The first tag of a rule colours its row. */
+  const color = (item: Item) => (section.ordered && session.config.tags?.find((t: Item) => t.id === item.tags?.[0])?.color) || "";
   const toggle = (i: number) => (chosen = chosen.includes(i) ? chosen.filter((n) => n !== i) : [...chosen, i]);
 
   /** New rules go below the chosen one. */
@@ -97,7 +99,14 @@
     change((l) => l.splice(at, 0, copy), [at]);
   }
   async function remove() {
-    await session.save((c) => (c[page] = c[page].filter((_: Item, i: number) => !chosen.includes(i))));
+    const gone = chosen.map((i) => items[i]!.id);
+    await session.save((c) => {
+      c[page] = c[page].filter((_: Item, i: number) => !chosen.includes(i));
+      if (page !== "tags") return;
+      // They only decorate, so nothing has to keep them.
+      for (const z of c.zones ?? []) if (gone.includes(z.tag)) delete z.tag;
+      for (const x of [...(c.policy ?? []), ...(c.nat ?? []), ...(c.addresses ?? [])]) if (x.tags) x.tags = x.tags.filter((t: string) => !gone.includes(t));
+    });
     chosen = [];
   }
   function table() {
@@ -130,7 +139,7 @@
         <tr>
           {#if editable}<th class="pick"><input type="checkbox" aria-label="Choose all" checked={chosen.length > 0 && chosen.length === shown.length} onchange={(e) => (chosen = e.currentTarget.checked ? shown.map((s) => s.i) : [])} /></th>{/if}
           {#if section.ordered}<th class="num pick">#</th>{/if}
-          {#each columns as f (f.key)}<th>{f.short ?? f.label}</th>{/each}
+          {#each columns as f (f.key)}<th class={{ main: f.key === main }}>{f.short ?? f.label}</th>{/each}
           {#if page === "interfaces"}<th>Link</th>{/if}
           {#if hits}<th class="num" title="Sessions since the firewall started">Hits</th>{/if}
         </tr>
@@ -138,11 +147,11 @@
       <tbody>
         {#await hits then used}
         {#each shown as { item, i } (item.id ?? i)}
-          <tr class={{ off: item.disabled, unused: unused && used && !used[item.id] }} title={item.comment} aria-selected={chosen.includes(i)} onclick={(e) => editable && choose(i, e)}>
+          <tr class={[color(item) && `c-${color(item)}`, { tinted: color(item), off: item.disabled, unused: unused && used && !used[item.id] }]} title={item.comment} aria-selected={chosen.includes(i)} onclick={(e) => editable && choose(i, e)}>
             {#if editable}<td class="keep pick"><input type="checkbox" aria-label="Choose {itemName(item)}" checked={chosen.includes(i)} onchange={() => toggle(i)} /></td>{/if}
-            {#if section.ordered}<td class="num dim">{i + 1}</td>{/if}
+            {#if section.ordered}<td class="num dim place">{i + 1}</td>{/if}
             {#each columns as f (f.key)}
-              <td>
+              <td class={{ main: f.key === main }}>
                 {#if f.key === main}<button class="link name" onclick={() => edit(i)}>{#if page === "interfaces"}{item.name}{:else}{cell(f, item)}{/if}</button>
                 {:else if page === "interfaces" && f.key === "address" && !item.address}{session.adapters.find((a) => a.name === item.name)?.addresses.join(", ")}
                 {:else}<Cell field={f} {item} />{/if}
@@ -204,6 +213,6 @@
 {/if}
 {#if deleting}
   <Dialog title="Delete" action="Delete" danger onsubmit={remove} onclose={() => (deleting = false)}>
-    <p>Delete {chosen.length === 1 ? `“${itemName(items[chosen[0]!] ?? {})}”` : counted(chosen.length, "item")} from the candidate?</p>
+    <p>Delete {chosen.length === 1 ? `“${itemName(items[chosen[0]!] ?? {})}”` : counted(chosen.length, "item")} from the candidate?{#if page === "tags"} Everything that has it loses it.{/if}</p>
   </Dialog>
 {/if}

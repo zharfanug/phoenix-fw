@@ -1,5 +1,5 @@
 <script lang="ts">
-  import type { Field } from "./sections";
+  import { colors, type Field } from "./sections";
   import type { Item } from "./state.svelte";
 
   let { fields, form = $bindable() }: { fields: Field[]; form: Item } = $props();
@@ -65,6 +65,10 @@
         <select {id} bind:value={form[f.key]}>
           {#each f.options() as [value, label] (value)}<option {value}>{label}</option>{/each}
         </select>
+      {:else if f.type === "color"}
+        <div {id} class="colors" role="radiogroup" aria-label={f.label}>
+          {#each colors as c (c)}<label class="c-{c}" title={c}><input type="radio" name={id} value={c} bind:group={form[f.key]} /><span class="hidden">{c}</span></label>{/each}
+        </div>
       {:else if f.type === "lines" || f.type === "rows" || f.type === "block"}
         <textarea {id} rows="4" spellcheck="false" bind:value={form[f.key]}></textarea>
       {:else if f.type === "number"}
