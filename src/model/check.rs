@@ -34,7 +34,7 @@ impl Config {
             p.push(format!("role \"{}\": {} is built in", r.name, r.id));
         }
         let apps = CATALOG.apps.iter().filter_map(|a| a.id.parse().ok()).collect::<Vec<Id>>();
-        let apps: HashSet<&Id> = apps.iter().collect();
+        let mut apps: HashSet<&Id> = apps.iter().collect();
         let built_in = CATALOG.categories().filter_map(|c| c.parse().ok()).collect::<Vec<Id>>();
         let mut categories = unique("URL category", self.url_categories.iter().map(|u| (&u.id, &u.name)), &mut p);
         for u in &self.url_categories {
@@ -46,6 +46,8 @@ impl Config {
             }
         }
         categories.extend(&built_in);
+        self.check_applications(&categories, &mut p);
+        apps.extend(self.applications.iter().map(|a| &a.id));
         unique("rule", self.policy.iter().map(|r| (&r.id, &r.name)), &mut p);
         unique("NAT rule", self.nat.iter().map(|r| (&r.id, &r.name)), &mut p);
 
@@ -551,6 +553,31 @@ impl Config {
     }
 }
 
+impl Config {
+    fn check_applications(&self, categories: &HashSet<&Id>, p: &mut Vec<String>) {
+        unique("application", self.applications.iter().map(|a| (&a.id, &a.name)), p);
+        let mut owners: HashMap<String, &Name> = HashMap::new();
+        for a in &self.applications {
+            let w = format!("application \"{}\"", a.name);
+            let (id, name) = (a.id.to_string(), a.name.to_string());
+            if CATALOG.apps.iter().any(|b| b.id == id || b.name.eq_ignore_ascii_case(&name)) {
+                p.push(format!("{w}: {name} ({id}) is built in"));
+            }
+            if let Some(c) = a.category.as_ref().filter(|c| !categories.contains(c)) {
+                p.push(format!("{w}: refers to unknown {c}"));
+            }
+            if a.domains.is_empty() {
+                p.push(format!("{w}: no domains"));
+            }
+            for d in &a.domains {
+                if let Some(other) = owners.insert(d.to_string().to_ascii_lowercase(), &a.name) {
+                    p.push(format!("{w}: {d} is already in \"{other}\""));
+                }
+            }
+        }
+    }
+}
+
 fn unique<'a>(kind: &str, items: impl Iterator<Item = (&'a Id, &'a Name)>, p: &mut Vec<String>) -> HashSet<&'a Id> {
     let (mut ids, mut names) = (HashSet::new(), HashSet::new());
     for (id, name) in items {
@@ -617,6 +644,7 @@ mod tests {
             "services": [{"id": "http", "name": "HTTP", "protocol": "tcp", "ports": "80"}],
             "policy": [{"id": "r1", "name": "Out", "tags": ["red"], "from": ["lan"], "to": ["wan"], "source": ["any"], "destination": ["any"], "services": ["any"], "apps": ["any"], "categories": ["any"], "action": "allow"}],
             "url_categories": [],
+            "applications": [{"id": "erp", "name": "ERP", "category": "games", "domains": ["erp.example.com"]}],
             "nat": [{"id": "n1", "name": "Out", "from": ["lan"], "to": ["wan"], "source": ["any"], "destination": ["any"], "services": ["any"], "snat": "interface"}],
             "dhcp": [{"interface": "eth1", "ranges": ["10.1.0.100-10.1.0.200"]}],
             "ldap": {"servers": ["ipa.example.com", "10.1.0.5:6360"], "bind_dn": "uid=fw,dc=example,dc=com", "base_dn": "dc=example,dc=com"},
@@ -659,6 +687,11 @@ mod tests {
             ("/policy/0/categories", json!(["youtube"]), "unknown youtube"),
             ("/url_categories", json!([{"id": "games", "name": "G", "domains": ["example.com"]}]), "built in"),
             ("/url_categories", json!([{"id": "mine", "name": "G", "domains": []}]), "no domains"),
+            ("/applications", json!([{"id": "youtube", "name": "G", "domains": ["example.com"]}]), "built in"),
+            ("/applications", json!([{"id": "mine", "name": "YouTube", "domains": ["example.com"]}]), "built in"),
+            ("/applications", json!([{"id": "mine", "name": "G", "domains": []}]), "no domains"),
+            ("/applications", json!([{"id": "mine", "name": "G", "category": "nope", "domains": ["example.com"]}]), "unknown nope"),
+            ("/applications", json!([{"id": "mine", "name": "G", "domains": ["example.com", "Example.com"]}]), "already in"),
             ("/policy/0/source", json!([]), "is empty"),
             ("/policy/0/source", json!(["any", "web"]), "valid id"),
             ("/policy/0/action", json!("ok"), "unknown variant"),

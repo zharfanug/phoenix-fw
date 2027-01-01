@@ -121,6 +121,7 @@ in
       "net.ipv4.tcp_syncookies" = true;
       # Bytes per session, for the traffic log.
       "net.netfilter.nf_conntrack_acct" = true;
+      # Leave nf_conntrack_timestamp off: conntrackd aborts on entries with it.
       "net.netfilter.nf_conntrack_max" = 262144;
       # Never adopt connections whose start was not seen.
       "net.netfilter.nf_conntrack_tcp_loose" = false;

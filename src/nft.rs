@@ -24,7 +24,7 @@ const PORTAL: &str = "tcp dport 4443";
 /// Marks of a session: its application is not known yet, or it was refused when
 /// it was. Others have none.
 const PENDING: u8 = 1;
-const REFUSED: u8 = 2;
+pub(crate) const REFUSED: u32 = 2;
 
 /// Port for the session table of the other firewall.
 pub const SESSION_PORT: u16 = 3780;

@@ -18,6 +18,8 @@
   // Stays the same while the menu closes. App makes a new menu for each value.
   const target = untrack(() => props.target);
   const found = $derived(target.kind === "action" ? null : home(target.kind, target.id));
+  /** Also built-in applications, which cannot be edited. */
+  const named = $derived(found ?? (target.kind === "app" ? { page: "applications", item: { id: target.id, name: target.name } } : null));
   const about = $derived(target.kind === "action" ? "" : describe(target.kind, target.id));
   const sides = $derived<[string, string][]>(
     target.side
@@ -69,7 +71,7 @@
   {/if}
   {#if target.filter}<button onclick={() => act(target.filter!)}><Funnel />Filter this list by it</button>{/if}
   {#each sides as [side, text] (side)}<button onclick={() => traffic(side)}><ArrowLeftRight />{text}</button>{/each}
-  {#if found}<button onclick={() => act(() => (desk.finder = { used: found }))}><Crosshair />Where is it used?</button>{/if}
+  {#if named}<button onclick={() => act(() => (desk.finder = { used: named }))}><Crosshair />Where is it used?</button>{/if}
   {#if target.kind === "address" && found && !found.item.members}<button onclick={() => act(() => navigator.clipboard?.writeText(about))}><Copy />Copy the address</button>{/if}
   {#if target.remove}<button onclick={() => act(target.remove!)}><X />Remove from here</button>{/if}
   {#if problem}<p class="error" role="alert">{problem}</p>{/if}

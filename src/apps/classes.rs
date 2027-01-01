@@ -29,6 +29,14 @@ pub struct Classes {
     /// was looked at during a commit matches nothing by accident.
     base: u32,
     own: HashMap<String, BTreeSet<String>>,
+    /// Applications of the configuration, by domain.
+    apps: HashMap<String, Service>,
+}
+
+#[derive(Clone)]
+struct Service {
+    id: String,
+    category: Option<String>,
 }
 
 fn is_web(protocol: &str) -> bool {
@@ -43,6 +51,11 @@ impl Classes {
                 own.entry(d.to_string().to_ascii_lowercase()).or_default().insert(u.id.to_string());
             }
         }
+        let mut apps = HashMap::new();
+        for a in &c.applications {
+            let service = Service { id: a.id.to_string(), category: a.category.as_ref().map(Id::to_string) };
+            apps.extend(a.domains.iter().map(|d| (d.to_string().to_ascii_lowercase(), service.clone())));
+        }
         let mut conditions: Vec<Condition> = Vec::new();
         for r in c.policy.iter().filter(|r| !r.disabled && r.looks_inside()) {
             let new = (r.apps.clone(), r.categories.clone());
@@ -50,10 +63,11 @@ impl Classes {
                 conditions.push(new);
             }
         }
-        let mut out = Classes { conditions, numbers: BTreeMap::new(), base: 0, own };
+        let mut out = Classes { conditions, numbers: BTreeMap::new(), base: 0, own, apps };
         let mut all: BTreeSet<Vec<bool>> = BTreeSet::new();
-        let hosts: HashSet<&str> =
-            CATALOG.apps.iter().flat_map(|a| a.domains.iter().copied()).chain(out.own.keys().map(String::as_str)).collect();
+        let hosts: HashSet<&str> = (CATALOG.apps.iter().flat_map(|a| a.domains.iter().copied()))
+            .chain(out.own.keys().chain(out.apps.keys()).map(String::as_str))
+            .collect();
         for p in CATALOG.apps.iter().filter(|a| a.category.is_none()) {
             all.insert(out.holds(&out.known(p.id, None)));
             if is_web(p.id) {
@@ -69,15 +83,28 @@ impl Classes {
 
     pub fn known(&self, protocol: &str, host: Option<&str>) -> Known {
         let host = host.unwrap_or_default();
-        let service = CATALOG.service(host);
-        let mut categories: BTreeSet<String> = service.and_then(|s| s.category).map(String::from).into_iter().collect();
+        let service = self.service(host);
+        let mut categories: BTreeSet<String> = service.iter().filter_map(|s| s.category.clone()).collect();
         for d in parents(host) {
             categories.extend(self.own.get(d).into_iter().flatten().cloned());
         }
         if categories.is_empty() && is_web(protocol) {
             categories.insert(UNCATEGORIZED.into());
         }
-        Known { protocol: protocol.into(), service: service.map(|s| s.id.into()), categories }
+        Known { protocol: protocol.into(), service: service.map(|s| s.id), categories }
+    }
+
+    /// The longest name decides. With the same one, the configuration does.
+    fn service(&self, host: &str) -> Option<Service> {
+        parents(host).find_map(|d| {
+            let built_in = || CATALOG.exactly(d).map(|a| Service { id: a.id.into(), category: a.category.map(Into::into) });
+            self.apps.get(d).cloned().or_else(built_in)
+        })
+    }
+
+    /// What the log calls a session: the service, or else the protocol.
+    pub fn name(&self, f: &Found) -> String {
+        f.host.as_deref().and_then(|h| self.service(h)).map_or_else(|| f.protocol.into(), |s| s.id)
     }
 
     fn holds(&self, k: &Known) -> Vec<bool> {
@@ -160,6 +187,33 @@ mod tests {
         assert_eq!(hits("http", ""), Vec::<usize>::new());
         assert_eq!(hits("ssh", ""), [1]);
         assert_eq!(hits("unknown_tcp", ""), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn own_applications() {
+        let any = || json!(["any"]);
+        let mut c = serde_json::to_value(config(&[
+            (json!(["erp"]), any()),
+            (any(), json!(["games"])),
+            (json!(["google"]), any()),
+            (json!(["plain"]), json!(["uncategorized"])),
+        ]))
+        .unwrap();
+        c["applications"] = json!([
+            {"id": "erp", "name": "ERP", "category": "games", "domains": ["ERP.example.net", "sheets.google.com"]},
+            {"id": "plain", "name": "Plain", "domains": ["plain.example.net"]}
+        ]);
+        let c: Config = serde_json::from_value(c).unwrap();
+        let classes = Classes::new(&c);
+        let found = |host: &str| Found { protocol: "ssl", host: Some(host.into()) };
+        let hits = |host: &str| (0..4).filter(|n| classes.of(&c.policy[*n]).contains(&classes.mark(&found(host)))).collect::<Vec<_>>();
+        assert_eq!(hits("www.erp.example.net"), [0, 1]);
+        assert_eq!(hits("sheets.google.com"), [0, 1], "longer than google.com");
+        assert_eq!(hits("www.google.com"), [2]);
+        assert_eq!(hits("plain.example.net"), [3]);
+        assert_eq!(hits("example.net"), Vec::<usize>::new());
+        let name = |host| classes.name(&found(host));
+        assert_eq!([name("erp.example.net"), name("www.youtube.com"), name("example.net")], ["erp", "youtube", "ssl"]);
     }
 
     #[test]

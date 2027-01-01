@@ -67,9 +67,9 @@ impl Catalog {
         all.into_iter()
     }
 
-    /// The service that a host belongs to. The longest name decides.
-    pub fn service(&self, host: &str) -> Option<&App> {
-        parents(host).find_map(|d| self.by_domain.get(d)).map(|n| &self.apps[*n])
+    /// The service that has this domain itself.
+    fn exactly(&self, domain: &str) -> Option<&App> {
+        self.by_domain.get(domain).map(|n| &self.apps[*n])
     }
 }
 
@@ -100,7 +100,7 @@ mod tests {
 
     #[test]
     fn longest_name_decides() {
-        let id = |h| CATALOG.service(h).map(|a| a.id);
+        let id = |h| parents(h).find_map(|d| CATALOG.exactly(d)).map(|a| a.id);
         assert_eq!(id("drive.google.com"), Some("google_drive"));
         assert_eq!(id("www.google.com"), Some("google"));
         assert_eq!(id("rr1---sn-x.googlevideo.com"), Some("youtube"));

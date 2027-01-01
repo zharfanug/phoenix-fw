@@ -47,6 +47,7 @@
   import Releases from "./pages/Releases.svelte";
   import Requests from "./pages/Requests.svelte";
   import Routing from "./pages/Routing.svelte";
+  import Sessions from "./pages/Sessions.svelte";
   import Traffic from "./pages/Traffic.svelte";
   import Vpn from "./pages/Vpn.svelte";
   import Versions from "./pages/Versions.svelte";
@@ -183,6 +184,7 @@
         {#if page === "dashboard"}<Dashboard />
         {:else if page === "activity"}<Activity />
         {:else if page === "traffic"}<Traffic />
+        {:else if page === "sessions"}<Sessions />
         {:else if page === "requests"}<Requests />
         {:else if page === "blocked"}<Blocked />
         {:else if page === "threats"}<Threats />

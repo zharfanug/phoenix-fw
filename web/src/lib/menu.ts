@@ -54,7 +54,7 @@ export const menu: Record<string, Group[]> = {
   Monitor: [
     { title: "Overview", pages: [["activity", ChartColumn]] },
     { title: "Logs", pages: [["traffic", ArrowLeftRight], ["threats", ShieldAlert], ["requests", Globe], ["audit", ScrollText]] },
-    { title: "State", pages: [["health", Gauge], ["leases", Network], ["vpn", Waypoints], ["devices", Smartphone], ["routing", Share]] },
+    { title: "State", pages: [["sessions", Cable], ["health", Gauge], ["leases", Network], ["vpn", Waypoints], ["devices", Smartphone], ["routing", Share]] },
     { title: "Blocking", pages: [["blocked", Ban], ["lists", ListChecks]] },
     { title: "Tools", pages: [["capture", Radar]] },
   ],
@@ -66,8 +66,8 @@ export const menu: Record<string, Group[]> = {
   Objects: [
     { title: "Addresses", pages: [["addresses", Monitor], ["address_groups", Folder]] },
     { title: "Services", pages: [["services", Plug], ["service_groups", Boxes]] },
+    { title: "App-ID", pages: [["applications", AppWindow], ["url_categories", Globe]] },
     { title: "Order", pages: [["tags", Tags]] },
-    { title: "Web", pages: [["url_categories", Globe]] },
   ],
   Network: [
     { title: "Interfaces", pages: [["interfaces", EthernetPort], ["zones", MapIcon]] },

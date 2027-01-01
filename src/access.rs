@@ -78,6 +78,7 @@ pub fn changed(a: &Config, b: &Config) -> BTreeSet<Area> {
         services,
         service_groups,
         url_categories,
+        applications,
         app_id,
         policy,
         protection,
@@ -89,8 +90,8 @@ pub fn changed(a: &Config, b: &Config) -> BTreeSet<Area> {
         dhcp,
         dns,
     } = a;
-    let objects = (tags, addresses, address_groups, services, service_groups, url_categories)
-        == (&b.tags, &b.addresses, &b.address_groups, &b.services, &b.service_groups, &b.url_categories);
+    let objects = (tags, addresses, address_groups, services, service_groups, url_categories, applications)
+        == (&b.tags, &b.addresses, &b.address_groups, &b.services, &b.service_groups, &b.url_categories, &b.applications);
     let web = (proxy, certificates, sites) == (&b.proxy, &b.certificates, &b.sites);
     let network = web
         && (zones, interfaces, tunnels, peers, routes, ospf, ospf_interfaces, portal, dhcp, dns)

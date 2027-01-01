@@ -94,8 +94,12 @@ block YouTube, allow only SSH and DNS, or allow web sites of your own list. The 
 name comes from TLS, QUIC and HTTP; protocols such as SSH, RDP or BitTorrent are
 recognised by their first bytes. Nothing is decrypted.
 
-- The list of services is built in (`src/apps/catalog.txt`). Add your own domains under
-  Objects > URL categories.
+- The list of services is built in (`src/apps/catalog.txt`). Add your own under
+  Objects > Applications: a name and its domains. Rules, the traffic log and Activity then
+  use it like the others. The longest domain decides.
+- Import takes a CSV file (`name,category,domains`, spaces between domains) or the JSON
+  file that Export makes, and shows what would change first.
+- Objects > URL categories groups domains without naming an application.
 - The first packets of a session pass until it is known, usually with the third packet.
   Then the first rule that matches decides, as always. What is refused at that point gets
   an answer, so programs do not wait.
@@ -237,6 +241,11 @@ put its public half in that file, and build your images with it:
     nix/run.sh upgrade key.pem    # result/phoenix-fw.upgrade
 
 ## Monitoring
+Monitor > Sessions shows every open session with its traffic and rate, and can end them.
+A TCP connection that was ended stays dead; the program has to connect again, which the
+rules decide as always. The age, rule, zones and application are only known for sessions that
+a rule logs.
+
 `https://<firewall>/api/v1/metrics` serves Prometheus. Create an API token with the
 role `readonly` and use it as bearer token. Syslog servers are set under Device >
 Syslog; messages follow RFC 5424 with JSON as text.

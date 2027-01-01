@@ -131,13 +131,14 @@ async fn serve() -> Res {
         eprintln!("the log of threats is off: {e}");
     }
     let classes = lock(&app.store).system().classes();
+    let names = classes.clone();
     std::thread::spawn(move || {
         apps::run(
             &classes,
             Box::new(move |id, found| {
                 if let Some(log) = &log {
-                    let service = found.host.as_deref().and_then(|h| apps::CATALOG.service(h));
-                    log.add(id, service.map_or(found.protocol, |s| s.id), found.host.as_deref());
+                    let classes = lock(&names).clone();
+                    log.add(id, &classes.name(found), found.host.as_deref());
                 }
             }),
         )

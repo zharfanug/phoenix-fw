@@ -9,8 +9,9 @@ export const homes: Partial<Record<Kind, string[]>> = {
   address: ["addresses", "address_groups"],
   service: ["services", "service_groups"],
   category: ["url_categories"],
+  app: ["applications"],
 };
-/** The list and the item behind a value. Applications have none. */
+/** The list and the item behind a value. Built-in ones have none. */
 export function home(kind: Kind, id: string): { page: string; item: Item } | null {
   for (const page of homes[kind] ?? []) {
     const item = (session.config[page] as Item[] | undefined)?.find((x) => x.id === id);

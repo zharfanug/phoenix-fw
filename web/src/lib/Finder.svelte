@@ -41,7 +41,7 @@
     {/each}
   </div>
   {#if result.items.length > MOST}<p class="dim">And {counted(result.items.length - MOST, "more place")}.</p>{/if}
-  {#if used && !result.items.length}<p class="empty">Nowhere. It can be deleted.</p>
+  {#if used && !result.items.length}<p class="empty">Nowhere.</p>
   {:else if text.trim() && !ip && !result.items.length && !result.pages.length}<p class="empty">Nothing found in the candidate.</p>
   {:else if !used && !text.trim()}<p class="empty">Looks through the whole candidate. An address also finds the networks it is in.</p>{/if}
 </Dialog>

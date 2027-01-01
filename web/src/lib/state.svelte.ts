@@ -30,9 +30,15 @@ export interface Adapter {
   addresses: string[];
 }
 
+export interface App {
+  id: string;
+  name: string;
+  category?: string | null;
+  domains: string[];
+}
 /** The applications that rules can name. Protocols have no category. */
 export interface Catalog {
-  apps: { id: string; name: string; category: string | null; domains: string[] }[];
+  apps: App[];
   categories: string[];
 }
 
@@ -44,7 +50,9 @@ class Session {
   adapters = $state<Adapter[]>([]);
   /** How many changes wait for a commit. */
   changes = $state(0);
-  catalog = $state.raw<Catalog>({ apps: [], categories: [] });
+  /** What the release brings, without the applications of the configuration. */
+  builtin = $state.raw<Catalog>({ apps: [], categories: [] });
+  readonly catalog = $derived<Catalog>({ apps: [...(this.config.applications ?? []), ...this.builtin.apps], categories: this.builtin.categories });
   /** Difference between the firewall's clock and ours, in seconds. */
   skew = 0;
   #tag = "";
@@ -52,7 +60,7 @@ class Session {
   async start() {
     const me = (await call<Me>("GET", "me")).data;
     if (!me.codes_required) {
-      this.catalog = (await call<Catalog>("GET", "apps")).data;
+      this.builtin = (await call<Catalog>("GET", "apps")).data;
       await this.reload();
     }
     // Last: it shows the pages, and their forms copy the configuration once.

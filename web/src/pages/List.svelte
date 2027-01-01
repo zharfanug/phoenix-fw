@@ -14,7 +14,9 @@
   import ListTree from "@lucide/svelte/icons/list-tree";
   import Plus from "@lucide/svelte/icons/plus";
   import Search from "@lucide/svelte/icons/search";
+  import Share from "@lucide/svelte/icons/share";
   import Trash from "@lucide/svelte/icons/trash-2";
+  import Upload from "@lucide/svelte/icons/upload";
   import X from "@lucide/svelte/icons/x";
   import { tick, untrack } from "svelte";
   import { counted, errorText, save, when } from "../lib/api";
@@ -27,9 +29,11 @@
   import Dialog from "../lib/Dialog.svelte";
   import Editor from "../lib/Editor.svelte";
   import { uses } from "../lib/find";
+  import ImportApps from "../lib/ImportApps.svelte";
+  import { exportApps } from "../lib/apps";
   import Palette from "../lib/Palette.svelte";
   import { href, route } from "../lib/route.svelte";
-  import { cell, describe, itemName, keyOf, newId, sections, type Field, type Kind } from "../lib/sections";
+  import { categoryName, cell, describe, freshId, itemName, keyOf, sections, type Field, type Kind } from "../lib/sections";
   import TagMark from "../lib/TagMark.svelte";
   import { session, type Item } from "../lib/state.svelte";
 
@@ -100,6 +104,9 @@
   const shown = $derived(items.map((item, i) => ({ item, i })).filter(({ i }) => text.toLowerCase().split(/\s+/).every((w) => words[i]!.includes(w))).filter(({ item }) => pins.every((p) => [item[p.field.key]].flat().includes(p.id)) && (!unused || isUnused(item))));
   const filtered = $derived(!!text || !!pins.length || !!unused);
   const spare = $derived(page === "interfaces" ? session.adapters.filter((a) => !items.some((i) => i.name === a.name)) : []);
+  /** Applications of the release. They can be looked at, not changed. */
+  const builtin = $derived(page === "applications" && !pins.length ? session.builtin.apps.filter((a) => text.toLowerCase().split(/\s+/).every((w) => `${a.name} ${a.category ? categoryName(a.category) : "protocol"} ${a.domains.join(" ")}`.toLowerCase().includes(w))) : []);
+  let importing = $state(false);
   const one = $derived(chosen.length === 1 ? chosen[0]! : null);
 
   /** Rules under the heading of their first tag. Their order stays. */
@@ -241,13 +248,13 @@
   function clone() {
     const at = one! + 1;
     const copy = structuredClone(items[one!]!);
-    if (section.id) copy.id = newId();
     if (copy.name) {
       const base = copy.name.replace(/ \d+$/, "");
       let n = 2;
       while (items.some((x) => x.name === `${base} ${n}`)) n++;
       copy.name = `${base} ${n}`;
     }
+    if (section.id) copy.id = freshId(page, copy.name ?? "");
     change((l) => l.splice(at, 0, copy), [at]);
   }
   async function remove() {
@@ -302,7 +309,7 @@
 <div class="fill">
   <div class="bar">
     <h1>{section.title}</h1>
-    <span class="dim">{filtered ? `${shown.length} of ${counted(items.length, "item")}` : counted(items.length, "item")}</span>
+    <span class="dim">{filtered ? `${shown.length} of ${counted(items.length, "item")}` : counted(items.length, "item")}{page === "applications" ? ` of your own, ${builtin.length} built in` : ""}</span>
     {#each pins as p (p)}<button class="chip" title="Take this filter away" onclick={() => (pins = pins.filter((x) => x !== p))}>{p.field.label}: <b>{p.name}</b><X /></button>{/each}
     <span class="space"></span>
     {#if page === "policy"}
@@ -353,6 +360,14 @@
             {#if link}<td><span class="verdict {a.up ? 'link-up' : 'link-down'}"><EthernetPort />{a.up ? "up" : "down"}</span></td>{/if}
           </tr>
         {/each}
+        {#each builtin as a (a.id)}
+          <tr>
+            {#if editable}<td></td>{/if}
+            {#each columns as f (f.key)}
+              <td class={["dim", { main: f.key === main }]}>{#if f.key === main}<button class="value" onclick={(e) => (desk.value = { at: e.currentTarget.getBoundingClientRect(), kind: "app", id: a.id, name: a.name })}>{a.name}</button>{:else if f.key === "category"}{a.category ? categoryName(a.category) : "Protocol"}{:else}{a.domains.join(", ")}{/if}</td>
+            {/each}
+          </tr>
+        {/each}
         {#if page === "policy" && !filtered}
           <tr class="dim">
             {#if editable}<td></td>{/if}<td></td>
@@ -361,7 +376,7 @@
         {/if}
       </tbody>
     </table>
-    {#if !shown.length && (filtered || (page !== "policy" && !spare.length))}<p class="empty">{filtered ? "Nothing matches." : "Nothing here yet."}</p>{/if}
+    {#if !shown.length && !builtin.length && (filtered || (page !== "policy" && !spare.length))}<p class="empty">{filtered ? "Nothing matches." : "Nothing here yet."}</p>{/if}
   </div>
   {#if objects && section.ordered}<Palette {page} />{/if}
   </div>
@@ -386,6 +401,10 @@
     {/if}
     <ColumnMenu columns={choice} />
     <button disabled={!shown.length} onclick={table}><Download />CSV</button>
+    {#if page === "applications"}
+      {#if editable}<button onclick={() => (importing = true)} title="Add or change many from a file"><Upload />Import</button>{/if}
+      <button disabled={!items.length} onclick={() => exportApps(chosen.length ? chosen.map((i) => items[i]!) : items)} title={chosen.length ? "The chosen ones, as a file for another firewall" : "All of your own, as a file for another firewall"}><Share />Export</button>
+    {/if}
     {#if section.ordered}
       <button aria-pressed={grouped} onclick={group} title="Under the first tag of each. The order stays."><ListTree />Group by tag</button>
       <button class="wide-only" aria-pressed={objects} onclick={toggleObjects} title="Drag objects into rules"><Library />Objects</button>
@@ -398,6 +417,7 @@
 {#if editing}
   <Editor {page} item={editing.item} start={editing.start} {place} onclose={() => (editing = null)} onsaved={(at) => (chosen = [at])} />
 {/if}
+{#if importing}<ImportApps onclose={() => (importing = false)} />{/if}
 {#if deleting}
   <Dialog title="Delete" action="Delete" danger onsubmit={remove} onclose={() => (deleting = false)}>
     <p>Delete {chosen.length === 1 ? `“${itemName(items[chosen[0]!] ?? {})}”` : counted(chosen.length, "item")} from the candidate?{#if page === "tags"} Everything that has it loses it.{/if}</p>

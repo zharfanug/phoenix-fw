@@ -43,7 +43,7 @@ export interface Section {
 }
 
 /** `social_media` as text. */
-const label = (id: string) => (id === "ai" ? "AI" : (id[0]!.toUpperCase() + id.slice(1)).replaceAll("_", " ").replace(/ dns$/i, " DNS").replace(/^Vpn/, "VPN"));
+export const label = (id: string) => (id === "ai" ? "AI" : (id[0]!.toUpperCase() + id.slice(1)).replaceAll("_", " ").replace(/ dns$/i, " DNS").replace(/^Vpn/, "VPN"));
 
 const items = (key: string): Item[] => session.config[key] ?? [];
 const named = (...keys: string[]) => () => keys.flatMap(items).map((x): Option => [x.id, x.name]);
@@ -77,7 +77,7 @@ const appFields: Field[] = [
     key: "apps",
     label: "Application",
     type: "many",
-    options: () => session.catalog.apps.map((a): Option => [a.id, a.category ? `${a.name} (${label(a.category)})` : `${a.name}, protocol`]),
+    options: () => session.catalog.apps.map((a): Option => [a.id, a.domains.length ? (a.category ? `${a.name} (${categoryName(a.category)})` : a.name) : `${a.name}, protocol`]),
     any: true,
     tab: "Application and service",
     kind: "app",
@@ -94,6 +94,7 @@ const appFields: Field[] = [
     hint: "Your own URL categories and the built-in ones. A rule with applications and categories needs both to match.",
   },
 ];
+export const categoryName = (id: string) => items("url_categories").find((c) => c.id === id)?.name ?? label(id);
 const matchAll = { from: ["any"], to: ["any"], source: ["any"], destination: ["any"], services: ["any"] };
 
 export const sections: Record<string, Section> = {
@@ -159,6 +160,17 @@ export const sections: Record<string, Section> = {
     id: true,
     fresh: {},
     fields: [name, { key: "domains", label: "Domains", type: "lines", required: true, hint: "One per line. example.com also means www.example.com and everything else below it." }],
+  },
+  applications: {
+    title: "Applications",
+    area: "objects",
+    id: true,
+    fresh: { domains: [] },
+    fields: [
+      name,
+      { key: "category", label: "Category", type: "pick", kind: "category", options: () => [["", "None"], ...session.catalog.categories.filter((c) => c !== "uncategorized").map((c): Option => [c, label(c)]), ...named("url_categories")()], hint: "Rules for a category then include it. URL categories with the same domains count as well." },
+      { key: "domains", label: "Domains", type: "lines", required: true, hint: "One per line. example.com also means everything below it. The longest name decides, so mail.example.com can be another application, also one within a built-in one." },
+    ],
   },
   protection: {
     title: "Protection",
@@ -441,6 +453,7 @@ export const otherPages: Record<string, { title: string; superuser?: boolean }> 
   devices: { title: "VPN devices" },
   routing: { title: "OSPF" },
   health: { title: "System" },
+  sessions: { title: "Sessions" },
   capture: { title: "Packet capture", superuser: true },
   test: { title: "Policy test" },
   versions: { title: "Versions" },
@@ -452,6 +465,16 @@ export const otherPages: Record<string, { title: string; superuser?: boolean }> 
 export const itemName = (x: Item): string => x.name ?? x.interface ?? x.group ?? x.destination ?? "";
 /** What others call an item by. */
 export const keyOf = (x: Item): string => x.id ?? itemName(x);
+/** An id for a new item. Logs show the one of an application, so it is readable. */
+export function freshId(page: string, name: string): string {
+  const base = name.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 28).replace(/_+$/, "");
+  if (page !== "applications" || !base) return newId();
+  const taken = new Set(["any", ...session.catalog.apps.map((a) => a.id)]);
+  if (!taken.has(base)) return base;
+  let n = 2;
+  while (taken.has(`${base}_${n}`)) n++;
+  return `${base}_${n}`;
+}
 export const newId = () => "o" + Array.from(crypto.getRandomValues(new Uint8Array(6)), (b) => b.toString(16).padStart(2, "0")).join("");
 
 /** Text of one table cell. */
@@ -485,6 +508,7 @@ export function describe(kind: Kind, id: string): string {
     const s = find("services");
     return s ? `${s.protocol}${s.ports ? " " + s.ports : ""}` : (find("service_groups")?.members ?? []).map(nameOf).join(", ");
   }
+  if (kind === "app") return session.catalog.apps.find((a) => a.id === id)?.domains.join(", ") ?? "";
   if (kind === "zone") return "";
   if (kind === "category") return (find("url_categories")?.domains ?? []).join(", ");
   return "";

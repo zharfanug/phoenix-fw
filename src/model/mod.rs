@@ -63,6 +63,9 @@ pub struct Config {
     pub service_groups: Vec<Group>,
     #[serde(default)]
     pub url_categories: Vec<UrlCategory>,
+    /// Besides those of [`crate::apps::CATALOG`].
+    #[serde(default)]
+    pub applications: Vec<Application>,
     #[serde(default)]
     pub app_id: AppId,
     #[serde(default)]
@@ -111,6 +114,7 @@ impl Config {
             services: vec![],
             service_groups: vec![],
             url_categories: vec![],
+            applications: vec![],
             app_id: AppId::default(),
             policy: vec![],
             protection: Protection::default(),
@@ -808,6 +812,20 @@ impl Rule {
 pub struct UrlCategory {
     pub id: Id,
     pub name: Name,
+    pub domains: Vec<Domain>,
+}
+
+/// An application that is known by the host name. Everything below a domain
+/// belongs to it, unless a longer name says otherwise.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Application {
+    /// The traffic log keeps it, also after a change of the name.
+    pub id: Id,
+    pub name: Name,
+    /// Built in, or a URL category.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<Id>,
     pub domains: Vec<Domain>,
 }
 

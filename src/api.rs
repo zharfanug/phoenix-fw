@@ -14,9 +14,9 @@ use crate::{
     logs::{self, Filter},
     lookup::{self, Question},
     mail::{self, Mailer},
-    model::{Certificate, Cidr, Config, HostPort, Protocol, PublicKey},
+    model::{Certificate, Cidr, Config, Domain, HostPort, Protocol, PublicKey},
     pair::{self, Pair},
-    proxy, release,
+    proxy, release, sessions,
     store::{self, Apply, Store, now},
     syslog::Forwarder,
     system, tls, totp, usage, wireguard,
@@ -38,7 +38,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs,
     io::{self, Read},
     net::{Ipv4Addr, SocketAddr, ToSocketAddrs},
@@ -309,6 +309,8 @@ pub fn router<A: Apply + Send + 'static>(app: Arc<App<A>>) -> Router {
         .route("/versions/{n}/load", post(load::<A>))
         .route("/traffic", get(traffic::<A>))
         .route("/requests", get(requests::<A>))
+        .route("/sessions", get(open_sessions::<A>))
+        .route("/sessions/end", post(end_sessions::<A>))
         .route("/threats", get(threats::<A>))
         .route("/detection", get(detection::<A>))
         .route("/detection/fetch", post(fetch_rules::<A>))
@@ -994,6 +996,40 @@ async fn traffic<A: Apply + Send + 'static>(State(app): Ctx<A>, _: Admin, filter
     blocking(&app, move |app| ok(logs::search(&app.logs(), &f).map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?)).await
 }
 
+async fn open_sessions<A: Apply + Send + 'static>(
+    State(app): Ctx<A>,
+    _: Admin,
+    filter: Result<Query<sessions::Filter>, QueryRejection>,
+) -> Reply {
+    let Query(f) = filter?;
+    blocking(&app, move |app| ok(sessions::list(&app.logs(), &f).map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?)).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EndSessions {
+    ids: HashSet<u32>,
+}
+
+/// Returns how many were ended. Those that are gone already do not count.
+async fn end_sessions<A: Apply + Send + 'static>(State(app): Ctx<A>, admin: Admin, body: Body<EndSessions>) -> Reply {
+    admin.policy()?;
+    let Json(b) = body?;
+    if b.ids.is_empty() || b.ids.len() > 1000 {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "choose 1 to 1000 sessions"));
+    }
+    blocking(&app, move |app| {
+        let failed = |e: std::io::Error| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("open sessions: {e}"));
+        let chosen = sessions::find(&b.ids).map_err(failed)?;
+        for s in &chosen {
+            admin.audit(app, "end session", &s.to_string())?;
+            sessions::end(s).map_err(failed)?;
+        }
+        ok(json!({"ended": chosen.len()}))
+    })
+    .await
+}
+
 async fn requests<A: Apply + Send + 'static>(
     State(app): Ctx<A>,
     _: Admin,
@@ -1033,18 +1069,25 @@ fn known(t: &PolicyTest, c: &Config) -> Result<Option<Known>, String> {
         (_, Some(80)) => "http",
         _ => "ssl",
     };
-    let app = match app {
-        Some(id) => Some(CATALOG.app(&id).ok_or_else(|| format!("{id:?} is not in the list of applications"))?),
-        None => None,
-    };
-    if let Some(domain) = app.and_then(|a| a.domains.first()) {
-        host = host.or(Some(domain.to_string()));
+    let mut protocol = web;
+    if let Some(id) = app {
+        let own = c.applications.iter().find(|a| a.id.to_string() == id).map(|a| a.domains.first().map(Domain::to_string));
+        let domain = match (own, CATALOG.app(&id)) {
+            (Some(domain), _) => domain,
+            (None, Some(a)) => {
+                if a.domains.is_empty() {
+                    protocol = a.id;
+                }
+                a.domains.first().map(|d| d.to_string())
+            }
+            (None, None) => return Err(format!("{id:?} is not in the list of applications")),
+        };
+        host = host.or(domain.map(|d| d.to_ascii_lowercase()));
     }
-    let protocol = app.filter(|a| a.domains.is_empty()).map_or(web, |a| a.id);
     Ok(Some(Classes::new(c).known(protocol, host.as_deref())))
 }
 
-/// The applications and categories that rules can name.
+/// The built-in applications and categories that rules can name.
 async fn catalog<A: Apply + Send + 'static>(State(_): Ctx<A>, _: Admin) -> Reply {
     ok(json!({"apps": CATALOG.apps, "categories": CATALOG.categories().collect::<Vec<_>>()}))
 }

@@ -22,7 +22,7 @@
       };
       services.resolved.enable = false;
       networking.resolvconf.enable = false;
-      environment.systemPackages = [ pkgs.dnsutils ];
+      environment.systemPackages = [ pkgs.dnsutils pkgs.python3 ];
     };
     server = { pkgs, ... }: {
       virtualisation.vlans = [ 2 ];
@@ -133,6 +133,47 @@
         firewall.sleep(2)
         ended = logged("action=allow&port=80")[0]
         assert ended["nat_source"] == "198.51.100.1" and ended["received"] > 0 and not ended["open"], ended
+
+    with subtest("open sessions"):
+        # Asks three times, which brings the session to the fast path, and once
+        # more when it is told to.
+        client.succeed("cat > /tmp/talk.py <<'EOF'\n" + """
+    import http.client, os, time
+    c = http.client.HTTPConnection("198.51.100.2", 80, timeout=3)
+    def ask():
+        c.request("GET", "/")
+        return c.getresponse().read().decode()
+    first = [ask() for _ in range(3)]
+    c.auto_open = 0
+    open("/tmp/ready", "w").write(str(first))
+    while not os.path.exists("/tmp/go"): time.sleep(0.1)
+    try: result = ask()
+    except Exception as e: result = type(e).__name__
+    open("/tmp/result", "w").write(result)
+    """ + "\nEOF")
+
+        def talk(end):
+            client.succeed("rm -f /tmp/ready /tmp/go /tmp/result; python3 /tmp/talk.py > /tmp/talk.log 2>&1 &")
+            client.wait_for_file("/tmp/ready", timeout=20)
+            firewall.sleep(1)
+            found = api("GET", "sessions?source=10.1.0.0/24&port=80&rule=Web")[0]
+            s = next(s for s in found["sessions"] if s["state"] == "open")
+            assert s["from"] == "LAN" and s["nat_source"] == "198.51.100.1" and s["received"] > 300 and s["fast"], s
+            assert abs(s["start"] - float(firewall.succeed("date +%s"))) < 20, s
+            if end:
+                assert api("POST", "sessions/end", {"ids": [s["id"], 1]})[0] == {"ended": 1}
+                left = api("GET", "sessions")[0]["sessions"]
+                assert s["id"] not in [x["id"] for x in left], left
+            client.succeed("touch /tmp/go")
+            client.wait_for_file("/tmp/result", timeout=20)
+            return client.succeed("cat /tmp/result").strip()
+
+        assert talk(False) == "198.51.100.1"
+        result = talk(True)
+        assert result == "TimeoutError", result
+        assert client.succeed(fetch(80)) == "198.51.100.1", "a new session is allowed"
+        assert api("GET", "sessions?destination=192.0.2.0/24")[0]["matching"] == 0
+        assert any(a["action"] == "end session" and "to 198.51.100.2:80" in a["detail"] for a in api("GET", "audit")[0])
 
     with subtest("use of rules"):
         def usage():

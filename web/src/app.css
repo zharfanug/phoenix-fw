@@ -145,6 +145,8 @@ tr.group button { display: inline-flex; align-items: center; gap: 7px; border: 0
 .find.whole, .find.whole input { width: 100%; } .found { margin-top: 10px; display: grid; }
 .found a { display: grid; grid-template-columns: 130px 1fr; gap: 2px 12px; padding: 6px 9px; border-radius: 5px; color: inherit; text-decoration: none; overflow-wrap: anywhere; } .found a:hover, .found a:focus { background: var(--hover); } .found small { color: var(--dim); } .found a span .dim { margin-left: 8px; }
 
+.paste { display: grid; gap: 4px; } .paste textarea { width: 100%; font-family: ui-monospace, monospace; font-size: 12.5px; }
+
 /* Dialogs and forms */
 .banner { display: flex; gap: 12px; align-items: center; padding: 8px 16px; background: #ffb454; color: #241500; font-weight: 550; }
 .banner button { background: #fff; color: #241500; border-color: #0003; }

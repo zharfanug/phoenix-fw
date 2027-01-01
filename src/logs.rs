@@ -30,22 +30,22 @@ use std::{
 const MAX_BYTES: u64 = 2 << 30;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct Tuple {
-    src: u32,
-    dst: u32,
-    proto: u8,
-    sport: u16,
-    dport: u16,
+pub(crate) struct Tuple {
+    pub src: u32,
+    pub dst: u32,
+    pub proto: u8,
+    pub sport: u16,
+    pub dport: u16,
 }
 
 /// A conntrack entry. `reply` shows the addresses after translation.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct Flow {
-    id: u32,
-    orig: Tuple,
-    reply: Tuple,
-    sent: u64,
-    received: u64,
+pub(crate) struct Flow {
+    pub id: u32,
+    pub orig: Tuple,
+    pub reply: Tuple,
+    pub sent: u64,
+    pub received: u64,
 }
 
 #[derive(Debug, PartialEq)]
@@ -87,7 +87,7 @@ fn tuple(b: &[u8]) -> Tuple {
     t
 }
 
-fn flow(b: &[u8]) -> Flow {
+pub(crate) fn flow(b: &[u8]) -> Flow {
     let mut f = Flow::default();
     let bytes = |b| attributes(b).find(|(k, _)| *k == 2).map_or(0, |(_, v)| be64(v));
     for (kind, v) in attributes(b) {
@@ -228,12 +228,15 @@ fn interfaces() -> HashMap<u32, String> {
     list.filter_map(|e| Some((index(&e)?, e.file_name().to_string_lossy().into_owned()))).collect()
 }
 
-/// Source and destination after translation, where they differ.
-fn translated(f: &Flow) -> [Option<u32>; 4] {
-    let pair = |new: (u32, u16), old: (u32, u16)| if new == old || new.0 == 0 { [None, None] } else { [Some(new.0), Some(new.1.into())] };
-    let [a, b] = pair((f.reply.dst, f.reply.dport), (f.orig.src, f.orig.sport));
-    let [c, d] = pair((f.reply.src, f.reply.sport), (f.orig.dst, f.orig.dport));
-    [a, b, c, d]
+impl Flow {
+    /// Source and destination after translation, where they differ.
+    pub fn translated(&self) -> [Option<u32>; 4] {
+        let pair =
+            |new: (u32, u16), old: (u32, u16)| if new == old || new.0 == 0 { [None, None] } else { [Some(new.0), Some(new.1.into())] };
+        let [a, b] = pair((self.reply.dst, self.reply.dport), (self.orig.src, self.orig.sport));
+        let [c, d] = pair((self.reply.src, self.reply.sport), (self.orig.dst, self.orig.dport));
+        [a, b, c, d]
+    }
 }
 
 /// Applications by conntrack id, until the rule reports the session. With the
@@ -260,7 +263,7 @@ fn write(db: &mut Connection, events: &[Event], apps: &mut Apps, names: &Names, 
                     let (action, id) = prefix.split_once(':').unwrap_or((prefix, ""));
                     let rule = names.rules.get(id).map_or(id, String::as_str);
                     let zone = |n: &u32| nics.get(n).map_or("", |nic| names.zones.get(nic).unwrap_or(nic));
-                    let (o, [a, b, c, d]) = (&f.orig, translated(f));
+                    let (o, [a, b, c, d]) = (&f.orig, f.translated());
                     let (app, host) = apps.remove(&f.id).map_or((None, None), |(_, app, host)| (Some(app), host));
                     let open = action == "allow";
                     let (ct, ended) = if open { (f.id, None) } else { (0, Some(time)) };
@@ -289,7 +292,7 @@ fn write(db: &mut Connection, events: &[Event], apps: &mut Apps, names: &Names, 
                     }
                 }
                 Event::End(f) if f.id != 0 => {
-                    let [a, b, c, d] = translated(f);
+                    let [a, b, c, d] = f.translated();
                     let values = params![f.id, time, f.sent, f.received, a, b, c, d, f.orig.src, f.orig.sport];
                     let ids = end.query_map(values, |r| r.get(0))?;
                     over.extend(ids.collect::<rusqlite::Result<Vec<u64>>>()?);
@@ -427,7 +430,7 @@ pub struct Session {
 }
 
 /// One part of a filter for addresses.
-fn range(text: &str) -> Result<Range, String> {
+pub(crate) fn range(text: &str) -> Result<Range, String> {
     if text.contains('-') {
         return text.parse();
     }

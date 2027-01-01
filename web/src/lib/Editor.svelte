@@ -3,7 +3,7 @@
   import Dialog from "./Dialog.svelte";
   import Fields from "./Fields.svelte";
   import RuleUsage from "./RuleUsage.svelte";
-  import { fromForm, itemName, newId, sections, toForm } from "./sections";
+  import { freshId, fromForm, itemName, sections, toForm } from "./sections";
   import { session, type Item } from "./state.svelte";
 
   interface Props {
@@ -25,7 +25,8 @@
     const list: Item[] = session.config[page] ?? [];
     const index = item ? list.indexOf(item) : -1;
     if (item && index < 0) throw new Error("It was changed in the meantime. Open it again.");
-    const next = { ...(item ?? (section.id ? { id: newId() } : {})), ...fromForm(section.fields, $state.snapshot(form)) };
+    const values = fromForm(section.fields, $state.snapshot(form));
+    const next = { ...(item ?? (section.id ? { id: freshId(page, values.name ?? "") } : {})), ...values };
     const at = item ? index : (place?.() ?? list.length);
     await session.save((c) => (c[page] ??= []).splice(at, item ? 1 : 0, next));
     onsaved?.(at);

@@ -28,6 +28,7 @@ pub mod pair;
 pub mod proxy;
 pub mod release;
 pub mod requests;
+pub mod sessions;
 pub mod store;
 pub mod syslog;
 pub mod system;

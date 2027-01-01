@@ -117,6 +117,21 @@ in
         assert api("GET", f"{question}&app=youtube")[0]["action"] == "deny"
         firewall.fail(f"curl -skf -b /tmp/jar 'https://127.0.0.1/api/v1/{question}'")
 
+    with subtest("own applications"):
+        def own(c):
+            c["applications"] = [{"id": "intranet", "name": "Intranet", "domains": ["www.example.com"]}]
+            c["policy"] = [rule("intra", apps=["intranet"], action="deny"), rule("all")]
+        commit(own)
+        assert web("www.example.com") is None
+        assert web("www.youtube.com") is not None
+        for _ in range(20):
+            if ("intranet", "www.example.com", "deny") in {(s["app"], s["host"], s["action"]) for s in logged()}:
+                break
+            time.sleep(1)
+        else:
+            raise Exception("not in the log by its own name")
+        assert api("GET", f"{question}&app=intranet")[0]["action"] == "deny"
+
     with subtest("known sessions are fast"):
         rules(rule("tube", apps=["youtube"], action="deny"), rule("all"))
         server.succeed("systemd-run --unit sink $(readlink -f $(which iperf3)) -s")
