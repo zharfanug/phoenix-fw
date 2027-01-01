@@ -334,6 +334,10 @@ impl Ports {
     pub fn contains(&self, port: u16) -> bool {
         self.0.iter().any(|(a, b)| (*a..=*b).contains(&port))
     }
+    /// First and last port of each part.
+    pub fn iter(&self) -> impl Iterator<Item = (u16, u16)> {
+        self.0.iter().copied()
+    }
 }
 
 /// Joins overlapping and adjacent address ranges. nftables rejects overlaps.

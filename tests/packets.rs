@@ -180,7 +180,7 @@ fn traffic_log(path: &Path) {
     assert_eq!((s.source.to_string().as_str(), s.destination_port), ("10.1.0.2", 80));
     assert_eq!(s.nat_source.map(|a| a.to_string()).as_deref(), Some("198.51.100.1"));
     assert!(s.nat_destination.is_none() && s.sent > 100 && s.received > 100, "{s:?}");
-    let denied = find(&Filter { port: Some(81), ..Filter::default() });
+    let denied = find(&Filter { port: "81".parse().ok(), ..Filter::default() });
     assert!(!denied.is_empty() && denied.iter().all(|s| s.rule == "default" && s.action == "deny" && !s.open), "{denied:?}");
     assert!(all.iter().all(|s| s.destination_port != 8080), "{all:?}");
 }

@@ -11,7 +11,9 @@ Status: early development, not ready for production.
 - Address lists from the web, such as lists of attackers or the networks of a country
 - Edit a candidate, compare, commit. A commit can undo itself unless confirmed
 - Every version is kept and can be loaded, downloaded and restored
-- Traffic log with search, session count per rule, policy test, packet capture
+- Traffic log with search, sums by application, source, destination and rule, policy
+  test, packet capture
+- First and last use of each rule, search across the whole configuration
 - Administrators from LDAP (FreeIPA, Active Directory) by group, login codes (TOTP)
 - Alerts, also by email, syslog forwarding (UDP, TCP, TLS), metrics for Prometheus
 - Two firewalls as a pair: when one fails, the other goes on with the same sessions
@@ -219,7 +221,7 @@ same adapters in the same order, on different hosts, and one more network betwee
 3. Press "Let a firewall join" and enter the code on the second one, on the same page.
 
 Changes are made on the active firewall and copied when they are committed, or
-confirmed if they had a time limit. The logs of each firewall stay on it.
+confirmed if they had a time limit. The logs and the use of rules stay on each firewall.
 
 To upgrade without an interruption, upgrade the standby one, suspend the active one,
 and then upgrade that. To go back to one firewall, delete the other VM first and then

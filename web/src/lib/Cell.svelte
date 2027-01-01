@@ -11,15 +11,25 @@
   import Network from "@lucide/svelte/icons/network";
   import Plug from "@lucide/svelte/icons/plug";
   import Tag from "@lucide/svelte/icons/tag";
-  import { cell, describe, type Field, type Kind } from "./sections";
+  import type { Snippet } from "svelte";
+  import { desk } from "./desk.svelte";
+  import { cell, describe, nameOf, type Field, type Kind } from "./sections";
   import { session, type Item } from "./state.svelte";
   import TagMark from "./TagMark.svelte";
   import Zone from "./Zone.svelte";
 
-  let { field, item }: { field: Field; item: Item } = $props();
+  interface Props {
+    field: Field;
+    item: Item;
+    /** Makes the values buttons, called with the one that was pressed. */
+    onvalue?: ((e: MouseEvent, id: string, name: string) => void) | undefined;
+  }
+  let { field, item, onvalue }: Props = $props();
   const SHOWN = 6;
   const value = $derived(item[field.key]);
   const names = $derived(field.type === "many" ? new Map(field.options()) : null);
+
+  const short = (id: string) => (names?.get(id) ?? nameOf(id)).replace(field.kind === "app" ? / \([^)]*\)$|, protocol$/ : /$^/, "");
 
   function icon(kind: Kind, id: string) {
     const has = (list: string) => (session.config[list] ?? []).find((x: Item) => x.id === id) as Item | undefined;
@@ -34,8 +44,20 @@
   }
 </script>
 
-{#if field.key === "action" && value}
-  <span class="verdict {value}">{#if value === "allow"}<CircleCheck />{:else if value === "deny"}<Ban />{:else}<CircleX />{/if}{value}</span>
+{#snippet press(id: string, content: Snippet<[string]>)}
+  {const name = $derived(short(id))}
+  {#if onvalue}<button class="value" draggable={!!field.kind && field.type === "many"} ondragstart={(e) => desk.grab(e, { kind: field.kind!, id, name })} ondragend={() => (desk.drag = null)} onclick={(e) => onvalue(e, id, name)}>{@render content(id)}</button>
+  {:else}{@render content(id)}{/if}
+{/snippet}
+{#snippet verdict(value: string)}<span class="verdict {value}">{#if value === "allow"}<CircleCheck />{:else if value === "deny"}<Ban />{:else}<CircleX />{/if}{value}</span>{/snippet}
+{#snippet zone(id: string)}<Zone {id} />{/snippet}
+{#snippet tag(id: string)}<TagMark {id} />{/snippet}
+{#snippet object(id: string)}
+  {const Icon = $derived(icon(field.kind!, id))}
+  <span class="object" title={describe(field.kind!, id)}><Icon />{short(id)}</span>
+{/snippet}
+
+{#if field.key === "action" && value}{@render press(value, verdict)}
 {:else if field.type === "flag"}
   {#if value}<span class="yes"><Check /><span class="hidden">yes</span></span>{/if}
 {:else if field.type === "many"}
@@ -44,22 +66,18 @@
   {:else}
     <div class={["values", { row: !field.kind }]}>
       {#each value.slice(0, SHOWN) as id (id)}
-        {#if field.kind === "zone"}<Zone {id} />
-        {:else if field.kind === "tag"}<TagMark {id} />
-        {:else if field.kind}
-          {const Icon = $derived(icon(field.kind, id))}
-          <span class="object" title={describe(field.kind, id)}><Icon />{(names?.get(id) ?? id).replace(/ \(.*\)$|, protocol$/, "")}</span>
+        {#if field.kind}{@render press(id, field.kind === "zone" ? zone : field.kind === "tag" ? tag : object)}
         {:else}<span class="tag">{names?.get(id) ?? id}</span>{/if}
       {/each}
       {#if value.length > SHOWN}<span class="dim" title={value.slice(SHOWN).map((v: string) => names?.get(v) ?? v).join(", ")}>and {value.length - SHOWN} more</span>{/if}
     </div>
   {/if}
 {:else if field.kind === "tag"}
-  {#if value}<TagMark id={value} />{/if}
+  {#if value}{@render press(value, tag)}{/if}
 {:else if field.type === "color"}
   <span class="zone c-{value}">{value}</span>
 {:else if field.kind === "zone"}
-  {#if value}<Zone id={value} />{:else}<span class="dim">management</span>{/if}
+  {#if value}{@render press(value, zone)}{:else}<span class="dim">management</span>{/if}
 {:else if field.type === "lines"}
   {#each (value ?? []).slice(0, SHOWN) as line}<div>{line}</div>{/each}
   {#if value?.length > SHOWN}<span class="dim">and {value.length - SHOWN} more</span>{/if}

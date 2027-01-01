@@ -190,7 +190,7 @@ impl Names {
     }
 }
 
-fn open(path: &Path) -> rusqlite::Result<Connection> {
+pub(crate) fn open(path: &Path) -> rusqlite::Result<Connection> {
     let db = Connection::open(path)?;
     // ct is the conntrack id while a session is open, then 0. Addresses are
     // numbers, so networks can be searched as ranges.
@@ -376,11 +376,12 @@ fn forward(db: &Connection, ids: &[u64], syslog: &Forwarder) {
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Filter {
-    /// Address or network, before or after translation.
+    /// Addresses, networks and ranges with commas between them, before or
+    /// after translation.
     pub source: Option<String>,
     pub destination: Option<String>,
-    /// Destination port.
-    pub port: Option<u16>,
+    /// Destination ports, such as `80,8000-8080`.
+    pub port: Option<Ports>,
     pub protocol: Option<String>,
     /// Application or protocol.
     pub app: Option<String>,
@@ -425,17 +426,43 @@ pub struct Session {
     pub received: u64,
 }
 
-const PROTOCOLS: [(u8, &str); 4] = [(1, "icmp"), (6, "tcp"), (17, "udp"), (47, "gre")];
+/// One part of a filter for addresses.
+fn range(text: &str) -> Result<Range, String> {
+    if text.contains('-') {
+        return text.parse();
+    }
+    let net: Cidr = if text.contains('/') { text.parse() } else { format!("{text}/32").parse() }?;
+    Ok(net.range())
+}
 
-fn condition(f: &Filter) -> Result<(String, Vec<Sql>), String> {
+pub(crate) const PROTOCOLS: [(u8, &str); 4] = [(1, "icmp"), (6, "tcp"), (17, "udp"), (47, "gre")];
+
+/// The most parts of one filter. A search looks at each for every session.
+const MAX_PARTS: usize = 200;
+
+/// What follows `WHERE`, and its values.
+pub(crate) fn condition(f: &Filter) -> Result<(String, Vec<Sql>), String> {
     let (mut sql, mut values) = (vec!["1".to_string()], Vec::<Sql>::new());
     for (col, text) in [("src", &f.source), ("dst", &f.destination)] {
         let Some(text) = text else { continue };
-        let net: Cidr = if text.contains('/') { text.parse() } else { format!("{text}/32").parse() }?;
-        let range = net.range();
-        values.extend([range.first, range.last].map(|a| Sql::from(i64::from(u32::from(a)))));
-        let n = values.len();
-        sql.push(format!("({col} BETWEEN ?{0} AND ?{1} OR nat_{col} BETWEEN ?{0} AND ?{1})", n - 1, n));
+        let ranges = text.split(',').map(|t| range(t.trim())).collect::<Result<Vec<_>, _>>()?;
+        if ranges.len() > MAX_PARTS {
+            return Err(format!("more than {MAX_PARTS} addresses"));
+        }
+        let mut parts = Vec::new();
+        for range in merge_ranges(ranges) {
+            values.extend([range.first, range.last].map(|a| Sql::from(i64::from(u32::from(a)))));
+            let n = values.len();
+            parts.push(format!("{col} BETWEEN ?{0} AND ?{1} OR nat_{col} BETWEEN ?{0} AND ?{1}", n - 1, n));
+        }
+        sql.push(format!("({})", parts.join(" OR ")));
+    }
+    if let Some(ports) = &f.port {
+        if ports.iter().count() > MAX_PARTS {
+            return Err(format!("more than {MAX_PARTS} ports"));
+        }
+        let parts: Vec<_> = ports.iter().map(|(a, b)| format!("dport BETWEEN {a} AND {b}")).collect();
+        sql.push(format!("({})", parts.join(" OR ")));
     }
     let proto = match f.protocol.as_deref() {
         None => None,
@@ -446,7 +473,6 @@ fn condition(f: &Filter) -> Result<(String, Vec<Sql>), String> {
     };
     let number = |n: u64| Sql::from(i64::try_from(n).unwrap_or(i64::MAX));
     for (test, v) in [
-        ("dport =", f.port.map(|p| number(p.into()))),
         ("proto =", proto.map(|p| number(p.into()))),
         ("app =", f.app.clone().map(Sql::from)),
         ("host LIKE '%' ||", f.host.as_ref().map(|h| Sql::from(h.to_ascii_lowercase().replace(['%', '_'], "") + "%"))),
@@ -498,12 +524,17 @@ fn session(r: &rusqlite::Row) -> rusqlite::Result<Session> {
     })
 }
 
+pub(crate) fn reader(path: &Path) -> rusqlite::Result<Connection> {
+    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+    db.busy_timeout(Duration::from_secs(5))?;
+    Ok(db)
+}
+
 /// The newest sessions first.
 pub fn search(path: &Path, f: &Filter) -> Result<Vec<Session>, String> {
     let (condition, values) = condition(f)?;
     let read = || {
-        let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
-        db.busy_timeout(Duration::from_secs(5))?;
+        let db = reader(path)?;
         let mut q = db.prepare(&format!("{SELECT} WHERE {condition} ORDER BY id DESC LIMIT {}", f.limit.unwrap_or(100).min(1000)))?;
         let rows = q.query_map(params_from_iter(values), session)?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
@@ -548,13 +579,14 @@ mod tests {
         assert_eq!(find(Filter::default()), ["gone", "default", "Web"]);
         assert_eq!(find(Filter { source: some("10.0.0.0/16"), ..Filter::default() }), ["default", "Web"]);
         assert_eq!(find(Filter { source: some("198.51.100.7"), ..Filter::default() }), ["Web"], "translated address");
-        assert_eq!(find(Filter { source: some("0.0.0.0/0"), port: Some(443), limit: Some(1), ..Filter::default() }), ["gone"]);
+        assert_eq!(find(Filter { source: some("0.0.0.0/0"), port: "400-500".parse().ok(), limit: Some(1), ..Filter::default() }), ["gone"]);
         assert_eq!(find(Filter { action: some("deny"), protocol: some("TCP"), ..Filter::default() }), ["default"]);
         assert_eq!(find(Filter { before: Some(2), ..Filter::default() }), ["Web"]);
         assert_eq!(find(Filter { app: some("youtube"), ..Filter::default() }), ["Web"]);
         assert_eq!(find(Filter { host: some("Tube.com"), ..Filter::default() }), ["Web"]);
         assert!(find(Filter { host: some("you_tube"), ..Filter::default() }).len() == 1, "no pattern");
-        assert!(find(Filter { port: Some(1), ..Filter::default() }).is_empty());
+        assert!(find(Filter { port: "1".parse().ok(), ..Filter::default() }).is_empty());
+        assert_eq!(find(Filter { source: some("10.0.0.5, 10.1.0.0-10.1.0.9"), ..Filter::default() }), ["gone", "Web"]);
         assert!(search(&path, &Filter { source: some("x"), ..Filter::default() }).is_err());
 
         let all = search(&path, &Filter::default()).unwrap();

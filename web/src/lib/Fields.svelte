@@ -1,13 +1,21 @@
 <script lang="ts">
+  import type { Snippet } from "svelte";
   import { colors, type Field } from "./sections";
   import type { Item } from "./state.svelte";
 
-  let { fields, form = $bindable() }: { fields: Field[]; form: Item } = $props();
+  interface Props {
+    fields: Field[];
+    form: Item;
+    disabled?: boolean;
+    /** One more tab, not part of the form. */
+    more?: { title: string; content: Snippet } | undefined;
+  }
+  let { fields, form = $bindable(), disabled = false, more }: Props = $props();
   const uid = $props.id();
   /** Search text of long lists, by field. */
   const search = $state<Record<string, string>>({});
   const LONG = 8;
-  const tabs = $derived([...new Set(fields.map((f) => f.tab))].filter((t) => t !== undefined));
+  const tabs = $derived([...new Set(fields.map((f) => f.tab))].filter((t) => t !== undefined).concat(more ? [more.title] : []));
   let chosen = $state<string>();
   const tab = $derived(chosen ?? tabs[0]);
 
@@ -41,7 +49,7 @@
     {#each tabs as t (t)}<button type="button" role="tab" aria-selected={t === tab} onclick={() => (chosen = t)}>{t}</button>{/each}
   </div>
 {/if}
-<div class="fields" oninvalidcapture={invalid}>
+<fieldset class="fields" hidden={!!more && tab === more.title} {disabled} oninvalidcapture={invalid}>
 {#each fields as f (f.key)}
   {const id = $derived(`${uid}-${f.key}`)}
   <div class="field" data-tab={f.tab} hidden={tabs.length > 1 && f.tab !== tab}>
@@ -82,4 +90,5 @@
     {#if f.hint}<small>{f.hint}</small>{/if}
   </div>
 {/each}
-</div>
+</fieldset>
+{#if more && tab === more.title}{@render more.content()}{/if}

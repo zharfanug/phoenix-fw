@@ -109,7 +109,7 @@
     <div class="inside"><Chart {points} span={SPAN} /></div>
   </section>
   <section class="card s4">
-    <h2>Applications</h2>
+    <h2>Applications <a href="#activity">Activity</a></h2>
     {#await apps then list}
       {#if list.length}
         <div class="inside">

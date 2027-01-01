@@ -6,15 +6,22 @@
   import KeyRound from "@lucide/svelte/icons/key-round";
   import LogOut from "@lucide/svelte/icons/log-out";
   import Menu from "@lucide/svelte/icons/menu";
+  import Search from "@lucide/svelte/icons/search";
   import Smartphone from "@lucide/svelte/icons/smartphone";
   import TriangleAlert from "@lucide/svelte/icons/triangle-alert";
   import User from "@lucide/svelte/icons/user";
   import { call, counted, errorText } from "./lib/api";
+  import { desk } from "./lib/desk.svelte";
+  import Editor from "./lib/Editor.svelte";
+  import Finder from "./lib/Finder.svelte";
   import Mark from "./lib/Mark.svelte";
   import { menu, tabOf } from "./lib/menu";
+  import { route } from "./lib/route.svelte";
   import { otherPages, sections } from "./lib/sections";
+  import ValueMenu from "./lib/ValueMenu.svelte";
   import { stack } from "./lib/stack";
   import { session } from "./lib/state.svelte";
+  import Activity from "./pages/Activity.svelte";
   import Admins from "./pages/Admins.svelte";
   import Codes from "./pages/Codes.svelte";
   import Devices from "./pages/Devices.svelte";
@@ -45,8 +52,7 @@
   import Versions from "./pages/Versions.svelte";
 
   const all = { ...sections, ...otherPages };
-  const fromUrl = () => (location.hash.slice(1) in all ? location.hash.slice(1) : "dashboard");
-  let wanted = $state(fromUrl());
+  const wanted = $derived(route.page in all ? route.page : "dashboard");
   const page = $derived(otherPages[wanted]?.superuser && !session.me?.rights.superuser ? "dashboard" : wanted);
   /** The side menu shows only its icons: by choice, or on a small window. */
   let short = $state(localStorage.getItem("side") === "short");
@@ -86,10 +92,24 @@
       error = errorText(e);
     }
   }
+  /** Nothing of the last page stays open. */
+  function leave() {
+    document.getElementById("drawer")?.hidePopover();
+    desk.value = desk.editing = desk.finder = null;
+  }
+  /** / or Ctrl+K searches, unless someone is writing or a window is open. */
+  function keys(e: KeyboardEvent) {
+    const writing = (e.target as Element).closest?.("input, textarea, select, dialog");
+    if (!session.me || session.me.codes_required || document.querySelector("dialog[open]")) return;
+    if ((e.key === "/" && !writing && !e.ctrlKey && !e.metaKey) || (e.key === "k" && (e.ctrlKey || e.metaKey))) {
+      e.preventDefault();
+      desk.finder = {};
+    }
+  }
   const keep = () => attempt(() => call("POST", "commit/confirm", {}).then(() => session.reload()));
 </script>
 
-<svelte:window onhashchange={() => { wanted = fromUrl(); document.getElementById("drawer")?.hidePopover(); }} />
+<svelte:window onhashchange={leave} onkeydown={keys} />
 
 {#await ready then}
   {#if !session.me}
@@ -114,6 +134,7 @@
         {#each Object.keys(menu) as t (t)}<a href="#{groups(t)[0]!.pages[0]![0]}" aria-current={t === tab}>{t}</a>{/each}
       </nav>
       <div class="right">
+        <button aria-label="Search everything" title="Search everything ( / )" onclick={() => (desk.finder = {})}><Search /><span class="wide-only">Search</span></button>
         {#if session.status.alerts}<a class="alerts" href="#health"><TriangleAlert />{counted(session.status.alerts, "alert")}</a>{/if}
         {#if session.me.rights.edit.length}
           <button
@@ -158,8 +179,9 @@
       {/if}
     <main {@attach stack}>
       {#if error}<p class="error" role="alert">{error}</p>{/if}
-      {#key page}
+      {#key route.hash}
         {#if page === "dashboard"}<Dashboard />
+        {:else if page === "activity"}<Activity />
         {:else if page === "traffic"}<Traffic />
         {:else if page === "requests"}<Requests />
         {:else if page === "blocked"}<Blocked />
@@ -195,6 +217,9 @@
       <span>Logged in as <b>{session.me.name}</b></span>
     </div>
     </div>
+    {#if desk.value}{#key desk.value}<ValueMenu target={desk.value} />{/key}{/if}
+    {#if desk.editing}<Editor page={desk.editing.page} item={desk.editing.item} onclose={() => (desk.editing = null)} />{/if}
+    {#if desk.finder}<Finder />{/if}
     {#if changing === "password"}<Password onclose={() => (changing = null)} />{/if}
     {#if changing === "codes"}<Codes onclose={() => (changing = null)} />{/if}
     {#if committing}<Commit onclose={() => (committing = false)} />{/if}

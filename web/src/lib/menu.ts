@@ -7,6 +7,7 @@ import Ban from "@lucide/svelte/icons/ban";
 import BookUser from "@lucide/svelte/icons/book-user";
 import Boxes from "@lucide/svelte/icons/boxes";
 import Cable from "@lucide/svelte/icons/cable";
+import ChartColumn from "@lucide/svelte/icons/chart-column";
 import EthernetPort from "@lucide/svelte/icons/ethernet-port";
 import FileKey from "@lucide/svelte/icons/file-key-2";
 import Fingerprint from "@lucide/svelte/icons/fingerprint";
@@ -51,6 +52,7 @@ export interface Group {
 export const menu: Record<string, Group[]> = {
   Dashboard: [{ title: "", pages: [["dashboard", LayoutDashboard]] }],
   Monitor: [
+    { title: "Overview", pages: [["activity", ChartColumn]] },
     { title: "Logs", pages: [["traffic", ArrowLeftRight], ["threats", ShieldAlert], ["requests", Globe], ["audit", ScrollText]] },
     { title: "State", pages: [["health", Gauge], ["leases", Network], ["vpn", Waypoints], ["devices", Smartphone], ["routing", Share]] },
     { title: "Blocking", pages: [["blocked", Ban], ["lists", ListChecks]] },

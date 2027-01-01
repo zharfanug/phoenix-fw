@@ -2,6 +2,7 @@
 
 pub mod access;
 pub mod accounts;
+pub mod activity;
 pub mod api;
 pub mod apps;
 pub mod capture;
@@ -33,5 +34,6 @@ pub mod system;
 pub mod tail;
 pub mod tls;
 pub mod totp;
+pub mod usage;
 pub mod web;
 pub mod wireguard;

@@ -7,6 +7,7 @@
   import Dialog from "../lib/Dialog.svelte";
   import Zone from "../lib/Zone.svelte";
   import { call, errorText, size, when } from "../lib/api";
+  import { route } from "../lib/route.svelte";
   import { session } from "../lib/state.svelte";
 
   interface Entry {
@@ -54,9 +55,12 @@
   );
   const PAGE = 100;
   const empty = { source: "", destination: "", port: "", protocol: "", app: "", host: "", action: "", rule: "", from: "", to: "", since: "", until: "" };
-  let filter = $state({ ...empty });
+  /** A link can bring a filter, with times in seconds. */
+  const local = (s: string) => new Date(Number(s) * 1000 - new Date(Number(s) * 1000).getTimezoneOffset() * 60000).toISOString().slice(0, 19);
+  const linked = Object.fromEntries([...route.query].filter(([k]) => k in empty).map(([k, v]) => [k, k === "since" || k === "until" ? local(v) : v]));
+  let filter = $state({ ...empty, ...linked });
   /** The filter in use. It changes only with the Search button. */
-  let active = $state.raw({ ...empty });
+  let active = $state.raw({ ...empty, ...linked });
   let list = $state.raw<Entry[]>([]);
   let more = $state(false);
   let live = $state(false);
@@ -119,7 +123,7 @@
 <form class="filters" onsubmit={search}>
   <label>Source <input bind:value={filter.source} placeholder="10.0.0.0/24" /></label>
   <label>Destination <input bind:value={filter.destination} placeholder="192.0.2.1" /></label>
-  <label>Port <input type="number" min="0" max="65535" bind:value={filter.port} /></label>
+  <label>Port <input size="8" bind:value={filter.port} placeholder="443" /></label>
   <label>Application
     <select bind:value={filter.app}><option value="">any</option>{#each session.catalog.apps as a (a.id)}<option value={a.id}>{a.name}</option>{/each}</select>
   </label>
@@ -132,8 +136,8 @@
   <label>Rule <input bind:value={filter.rule} size="12" /></label>
   <label>Host name <input bind:value={filter.host} placeholder="example.com" size="14" /></label>
   <label>Protocol <input bind:value={filter.protocol} placeholder="tcp" size="5" /></label>
-  <label>After <input type="datetime-local" bind:value={filter.since} /></label>
-  <label>Before <input type="datetime-local" bind:value={filter.until} /></label>
+  <label>After <input type="datetime-local" step="1" bind:value={filter.since} /></label>
+  <label>Before <input type="datetime-local" step="1" bind:value={filter.until} /></label>
   {/if}
   <button class="primary">Search</button>
   <button type="button" onclick={() => only(empty)}>Clear</button>

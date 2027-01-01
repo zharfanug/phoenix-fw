@@ -128,10 +128,21 @@
         assert allowed and allowed[0]["rule"] == "Web" and allowed[0]["from"] == "LAN" and allowed[0]["to"] == "WAN", allowed
         assert logged("port=81&source=10.1.0.0/24")[0]["action"] == "deny"
         assert api("GET", "hits")[0]["web"] >= 1
+        assert logged("port=80-81&source=10.1.0.0-10.1.0.255,192.0.2.1&action=allow")
         firewall.succeed("conntrack -D -p tcp --dport 80")
         firewall.sleep(2)
         ended = logged("action=allow&port=80")[0]
         assert ended["nat_source"] == "198.51.100.1" and ended["received"] > 0 and not ended["open"], ended
+
+    with subtest("use of rules"):
+        def usage():
+            return api("GET", "usage")[0]["web"]
+        firewall.wait_until_succeeds("curl -skf -b /tmp/jar https://127.0.0.1/api/v1/usage | grep -E '.web.:.*.first.:[0-9]'", timeout=30)
+        used = usage()
+        assert used["hits"] >= 1 and used["created"] <= used["first"] <= used["last"], used
+        sums = api("GET", "activity")[0]
+        assert sums["total"]["sessions"] >= 2 and sums["total"]["blocked"] >= 1, sums
+        assert "Web" in [v["value"] for v in sums["top"]["rule"]["values"]], sums
 
     with subtest("syslog, alerts and metrics"):
         def send_logs(c):

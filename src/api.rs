@@ -3,6 +3,7 @@
 use crate::{
     access::{self, Rights},
     accounts::{self, Account, Accounts, Service, User},
+    activity,
     apps::{CATALOG, Classes, Known},
     capture, devices,
     diff::diff,
@@ -18,7 +19,7 @@ use crate::{
     proxy, release,
     store::{self, Apply, Store, now},
     syslog::Forwarder,
-    system, tls, totp, wireguard,
+    system, tls, totp, usage, wireguard,
 };
 use axum::{
     Extension, Json, Router,
@@ -73,6 +74,11 @@ impl<A> App<A> {
     /// Database of the traffic log.
     pub fn logs(&self) -> PathBuf {
         self.data.join("logs.db")
+    }
+
+    /// Use of the rules.
+    pub fn usage(&self) -> PathBuf {
+        self.data.join("usage.db")
     }
 
     /// Requests to web sites.
@@ -322,6 +328,8 @@ pub fn router<A: Apply + Send + 'static>(app: Arc<App<A>>) -> Router {
         .route("/keys", get(keys::<A>).post(add_key::<A>))
         .route("/keys/{id}", delete(delete_key::<A>))
         .route("/hits", get(hits::<A>))
+        .route("/usage", get(rule_usage::<A>))
+        .route("/activity", get(traffic_activity::<A>))
         .route("/admins", get(admins::<A>))
         .route("/admins/{name}", delete(delete_admin::<A>).put(set_admin::<A>))
         .route("/mfa", get(mfa_names::<A>))
@@ -1112,6 +1120,23 @@ async fn hits<A: Apply + Send + 'static>(State(app): Ctx<A>, _: Admin) -> Reply 
     .await
 }
 
+/// First and last use of each rule, also from before a restart.
+async fn rule_usage<A: Apply + Send + 'static>(State(app): Ctx<A>, _: Admin) -> Reply {
+    blocking(&app, |app| ok(usage::read(&app.usage()).map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?)).await
+}
+
+/// Sums over the traffic log.
+async fn traffic_activity<A: Apply + Send + 'static>(State(app): Ctx<A>, _: Admin, filter: Result<Query<Filter>, QueryRejection>) -> Reply {
+    /// One at a time, since each reads a large part of the log.
+    static ONE: Mutex<()> = Mutex::new(());
+    let Query(f) = filter?;
+    blocking(&app, move |app| {
+        let _one = lock(&ONE);
+        ok(activity::read(&app.logs(), &f, now()).map_err(refused)?)
+    })
+    .await
+}
+
 fn etag(c: &Config) -> Result<String, ApiError> {
     let hash = Sha256::digest(serde_json::to_vec(c)?);
     Ok(format!("\"{}\"", hash[..16].iter().map(|b| format!("{b:02x}")).collect::<String>()))
@@ -1736,6 +1761,8 @@ mod tests {
             "ospf",
             "traffic",
             "hits",
+            "usage",
+            "activity",
             "health",
             "metrics",
             "releases",

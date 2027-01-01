@@ -21,7 +21,7 @@ use phoenixd::{
     store::{Apply, Store, now},
     syslog::{Forwarder, Severity},
     system::{self, System},
-    web,
+    usage, web,
 };
 use std::{
     collections::BTreeSet,
@@ -152,6 +152,12 @@ async fn serve() -> Res {
     std::thread::spawn(move || follow_attackers(&timer));
     let timer = app.clone();
     std::thread::spawn(move || follow_lists(&timer));
+    let timer = app.clone();
+    std::thread::spawn(move || {
+        if let Err(e) = follow_usage(&timer) {
+            eprintln!("the use of rules is not recorded: {e}");
+        }
+    });
 
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let tls = tls(&data.join("tls-cert.pem"), &data.join("tls-key.pem")).await?;
@@ -274,6 +280,42 @@ fn follow_pair(app: &App<System>) {
         }
         last = error;
     }
+}
+
+/// Remembers when rules were used and changed. Returns only if the record
+/// cannot be opened.
+fn follow_usage(app: &App<System>) -> Result<(), String> {
+    let mut record = usage::Record::open(&app.usage()).map_err(|e| e.to_string())?;
+    let mut last = None;
+    loop {
+        let error = look_at_rules(app, &mut record).err();
+        if error != last
+            && let Some(e) = &error
+        {
+            eprintln!("the use of rules was not recorded: {e}, trying again");
+        }
+        last = error;
+        std::thread::sleep(Duration::from_secs(usage::INTERVAL));
+    }
+}
+
+fn look_at_rules(app: &App<System>, record: &mut usage::Record) -> Result<(), String> {
+    let known = record.version().map_err(|e| e.to_string())?;
+    let running = lock(&app.store).state().running;
+    if running != known {
+        // The first time, older versions tell when each rule was made.
+        let first = if known == 0 { 1 } else { running };
+        for n in first..=running {
+            let version = lock(&app.store).version(n);
+            match version {
+                Ok(v) => record.learn(&v.config, &v.meta, now()).map_err(|e| e.to_string())?,
+                Err(e) if n == running => return Err(e.to_string()),
+                // Gone, or written by a release that knew something else.
+                Err(_) => {}
+            }
+        }
+    }
+    record.count(&system::hits()?, now()).map_err(|e| e.to_string())
 }
 
 /// Blocks the devices of people who have left the directory.

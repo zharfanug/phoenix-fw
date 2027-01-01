@@ -15,6 +15,8 @@ interface Base {
   short?: string;
   /** What the values are, for colours, icons and explanations. */
   kind?: Kind;
+  /** Lists whose items the values name, where `kind` does not say it. */
+  names?: string[];
 }
 export const colors = ["gray", "red", "orange", "yellow", "lime", "green", "teal", "cyan", "blue", "purple", "pink", "brown"];
 export type Kind = "tag" | "zone" | "address" | "service" | "app" | "category";
@@ -167,7 +169,7 @@ export const sections: Record<string, Section> = {
       { key: "block_logins", label: "Block failed logins", type: "flag", hint: "After 20 wrong logins to this firewall or the VPN portal within an hour. Networks of interfaces without a zone are never blocked." },
       { key: "block_hours", label: "Hours to block", type: "number", required: true },
       { key: "never_block", label: "Never block", type: "many", options: addresses, kind: "address", hint: "These are not limited either. Include offices and monitoring that use your sites a lot." },
-      { key: "limited", label: "Zones", type: "many", options: zones, any: true, hint: "Where port scans and the limits below count, for each source address. Programs in inside zones can look like a scan, so the outside is often enough." },
+      { key: "limited", label: "Zones", type: "many", names: ["zones"], options: zones, any: true, hint: "Where port scans and the limits below count, for each source address. Programs in inside zones can look like a scan, so the outside is often enough." },
       { key: "new_sessions_per_second", label: "New sessions per second", type: "number", hint: "Twice as many for a moment. Empty: no limit. Many people can share one address." },
       { key: "open_sessions", label: "Open sessions", type: "number", hint: "At the same time. Empty: no limit." },
     ],
@@ -176,7 +178,7 @@ export const sections: Record<string, Section> = {
     title: "Detection",
     area: "policy",
     fields: [
-      { key: "zones", label: "Look at", type: "many", options: zones, hint: "Compares the traffic of these zones with rules for known attacks. It sees a copy, so it cannot break traffic, but it needs 300 MB of memory and shares the processor. Inside zones show which computer is meant. Nothing chosen: off." },
+      { key: "zones", label: "Look at", type: "many", names: ["zones"], options: zones, hint: "Compares the traffic of these zones with rules for known attacks. It sees a copy, so it cannot break traffic, but it needs 300 MB of memory and shares the processor. Inside zones show which computer is meant. Nothing chosen: off." },
       { key: "all_rules", label: "All rules", type: "flag", hint: "Also those that only inform or are often wrong. Needs 600 MB. Otherwise only serious ones with high confidence." },
       { key: "block", label: "Block", type: "flag", hint: "Drop everything from and to the outside address of a serious TCP alert, for the hours set under Protection. The first packets have passed by then." },
       { key: "ignore", label: "Ignored rules", type: "lines", hint: "One number per line, as shown in Monitor > Threats." },
@@ -228,7 +230,7 @@ export const sections: Record<string, Section> = {
     fresh: {},
     fields: [
       name,
-      { key: "tunnel", label: "Tunnel", type: "pick", options: () => items("tunnels").map((t) => [t.name, t.name]) },
+      { key: "tunnel", label: "Tunnel", type: "pick", names: ["tunnels"], options: () => items("tunnels").map((t) => [t.name, t.name]) },
       { key: "public_key", label: "Public key", type: "text", required: true, detail: true, hint: "Of the other end. The key of this firewall is under Monitor, VPN." },
       { key: "endpoint", label: "Endpoint", type: "text", hint: "vpn.example.com or 192.0.2.1:51820. Empty: the peer calls this firewall." },
       { key: "networks", label: "Networks", type: "lines", required: true, hint: "One per line. A device: its address in the tunnel, 10.8.0.2/32. A site: also the networks behind it." },
@@ -240,7 +242,7 @@ export const sections: Record<string, Section> = {
     title: "VPN portal",
     area: "network",
     fields: [
-      { key: "tunnel", label: "Tunnel", type: "pick", options: () => [["", "None (the portal is off)"], ...items("tunnels").map((t): Option => [t.name, t.name])], hint: "People add their own devices to it at https://this-firewall:4443, where an interface allows “portal”. They need an account with any role; “vpn” gives nothing else." },
+      { key: "tunnel", label: "Tunnel", type: "pick", names: ["tunnels"], options: () => [["", "None (the portal is off)"], ...items("tunnels").map((t): Option => [t.name, t.name])], hint: "People add their own devices to it at https://this-firewall:4443, where an interface allows “portal”. They need an account with any role; “vpn” gives nothing else." },
       { key: "endpoint", label: "Address for devices", type: "text", hint: "vpn.example.com or 192.0.2.1:51820. How devices reach this firewall from outside." },
       { key: "networks", label: "Networks", type: "lines", hint: "One per line. What devices send through the VPN. Empty: everything." },
       { key: "dns", label: "DNS servers", type: "lines", hint: "One per line. For the devices, such as the address of the tunnel, which then has to allow “dns”." },
@@ -260,7 +262,7 @@ export const sections: Record<string, Section> = {
       { key: "servers", label: "Servers", type: "lines", tab: "Servers", required: true, hint: "One per line, such as http://10.0.0.5:8080. Requests are spread over all of them." },
       { key: "any_server_certificate", label: "Do not check servers", type: "flag", tab: "Servers", detail: true, hint: "For servers with https and a certificate of their own." },
       { key: "health_path", label: "Health check", type: "text", tab: "Servers", detail: true, hint: "Path that is asked every 5 seconds, such as /health. Servers that do not answer well get no requests." },
-      { key: "certificate", label: "Certificate", type: "pick", tab: "General", options: () => [["acme", "Automatic (ACME)"], ...named("certificates")(), ["http", "None, without encryption"]] },
+      { key: "certificate", label: "Certificate", type: "pick", names: ["certificates"], tab: "General", options: () => [["acme", "Automatic (ACME)"], ...named("certificates")(), ["http", "None, without encryption"]] },
       { key: "access", label: "Allowed clients", type: "many", tab: "Access", options: addresses, any: true, kind: "address" },
       { key: "requests_per_second", label: "Requests per second", type: "number", tab: "Access", detail: true, hint: "For each client address, twice as many for a moment. Empty: no limit." },
       { key: "login_url", label: "Login check", type: "text", tab: "Access", detail: true, hint: "Is asked about each request (forward auth). For authentik: http://10.0.0.9:9000/outpost.goauthentik.io/auth/traefik. Add another site with the path /outpost.goauthentik.io for its login pages." },
@@ -279,7 +281,7 @@ export const sections: Record<string, Section> = {
     title: "Settings",
     area: "network",
     fields: [
-      { key: "interfaces", label: "Interfaces", type: "many", options: () => [...items("interfaces"), ...items("tunnels")].filter((i) => i.zone).map((i): Option => [i.name, i.name]), hint: "Ports 80 and 443 of their addresses lead to the web sites. An interface that allows “https” for this web interface cannot be used." },
+      { key: "interfaces", label: "Interfaces", type: "many", names: ["interfaces", "tunnels"], options: () => [...items("interfaces"), ...items("tunnels")].filter((i) => i.zone).map((i): Option => [i.name, i.name]), hint: "Ports 80 and 443 of their addresses lead to the web sites. An interface that allows “https” for this web interface cannot be used." },
       { key: "acme_email", label: "Mail address for ACME", type: "text", hint: "The authority may write here about your certificates." },
       { key: "acme_server", label: "ACME server", type: "text", hint: "Empty: Let's Encrypt. By using automatic certificates you accept the terms of the authority. It must reach this firewall on port 80." },
       { key: "acme_ca", label: "CA of the ACME server", type: "block", hint: "In PEM form, for an authority of your own." },
@@ -312,7 +314,7 @@ export const sections: Record<string, Section> = {
     area: "network",
     fresh: { area: "0.0.0.0" },
     fields: [
-      { key: "interface", label: "Interface", type: "pick", options: () => [...items("interfaces").filter((i) => i.zone), ...items("tunnels")].map((i): Option => [i.name, i.name]) },
+      { key: "interface", label: "Interface", type: "pick", names: ["interfaces", "tunnels"], options: () => [...items("interfaces").filter((i) => i.zone), ...items("tunnels")].map((i): Option => [i.name, i.name]) },
       { key: "area", label: "Area", type: "text", required: true, hint: "0.0.0.0 is the backbone." },
       { key: "cost", label: "Cost", type: "number", hint: "Lower is better. Empty: by speed." },
       { key: "passive", label: "Passive", type: "flag", hint: "Announce this network, but accept no neighbours. For networks with users." },
@@ -324,7 +326,7 @@ export const sections: Record<string, Section> = {
     area: "network",
     fresh: { lease_seconds: 3600, register_names: true },
     fields: [
-      { key: "interface", label: "Interface", type: "pick", options: () => items("interfaces").filter((i) => i.address).map((i) => [i.name, i.name]) },
+      { key: "interface", label: "Interface", type: "pick", names: ["interfaces", "tunnels"], options: () => items("interfaces").filter((i) => i.address).map((i) => [i.name, i.name]) },
       { key: "ranges", label: "Ranges", type: "lines", hint: "One per line: 10.0.0.100-10.0.0.200" },
       { key: "gateway", label: "Gateway", type: "text", hint: "Empty: this firewall.", detail: true },
       { key: "dns", label: "DNS servers", type: "lines", hint: "One per line. Empty: this firewall.", detail: true },
@@ -361,6 +363,7 @@ export const sections: Record<string, Section> = {
         key: "link",
         label: "Link",
         type: "pick",
+        names: ["interfaces"],
         options: () => [["", "None (a single firewall)"], ...items("interfaces").filter((i) => !i.zone).map((i): Option => [i.name, i.name])],
         hint: "An interface without a zone, with an address for each firewall. Best a network of its own: whoever is on it can disturb the pair.",
       },
@@ -395,7 +398,7 @@ export const sections: Record<string, Section> = {
     fresh: { role: "readonly" },
     fields: [
       { key: "group", label: "Group", type: "text", required: true, hint: "cn=admins,cn=groups,cn=accounts,dc=example,dc=com. The first line with a group of the user counts." },
-      { key: "role", label: "Role", type: "pick", options: () => [["superuser", "superuser"], ["readonly", "readonly"], vpnRole, ...named("roles")()] },
+      { key: "role", label: "Role", type: "pick", names: ["roles"], options: () => [["superuser", "superuser"], ["readonly", "readonly"], vpnRole, ...named("roles")()] },
     ],
   },
   email: {
@@ -427,6 +430,7 @@ export const sections: Record<string, Section> = {
 /** Pages that are not part of the candidate. */
 export const otherPages: Record<string, { title: string; superuser?: boolean }> = {
   dashboard: { title: "Dashboard" },
+  activity: { title: "Activity" },
   traffic: { title: "Traffic" },
   requests: { title: "Site requests" },
   blocked: { title: "Blocked" },
@@ -446,6 +450,8 @@ export const otherPages: Record<string, { title: string; superuser?: boolean }> 
 };
 
 export const itemName = (x: Item): string => x.name ?? x.interface ?? x.group ?? x.destination ?? "";
+/** What others call an item by. */
+export const keyOf = (x: Item): string => x.id ?? itemName(x);
 export const newId = () => "o" + Array.from(crypto.getRandomValues(new Uint8Array(6)), (b) => b.toString(16).padStart(2, "0")).join("");
 
 /** Text of one table cell. */
